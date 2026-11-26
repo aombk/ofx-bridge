@@ -60,9 +60,9 @@ impl OfxProvider {
         OfxProvider { catalog: Catalog::new(), effects: BTreeMap::new() }
     }
 
-    /// Effects for `binaries`. With `fresh`, effects known already are not returned again
-    /// (`load` answers with the new ones only).
-    fn add(&mut self, binaries: Vec<(String, Description)>, fresh: bool) -> (Vec<Arc<dyn EffectPlugin>>, Vec<String>) {
+    /// Effects for `binaries`, each once.
+    fn add(&mut self, binaries: Vec<(String, Description)>) -> (Vec<Arc<dyn EffectPlugin>>, Vec<String>) {
+        let mut listed = HashSet::new();
         let (mut list, mut errors): (Vec<Arc<dyn EffectPlugin>>, Vec<String>) = (Vec::new(), Vec::new());
         for (binary, d) in binaries {
             if let Some(e) = &d.error {
@@ -79,7 +79,7 @@ impl OfxProvider {
                 if let Some(known) = self.effects.get(&id) {
                     if known.binary != binary {
                         errors.push(format!("{binary}: {id} is offered by {} already", known.binary));
-                    } else if !fresh {
+                    } else if listed.insert(id) {
                         list.push(Arc::new(OfxEffect { def: known.clone() }));
                     }
                     continue;
@@ -93,7 +93,8 @@ impl OfxProvider {
                     log::debug!("{id}: not shown: {}", described.hidden.join(", "));
                 }
                 let def = Arc::new(EffectDef { binary: binary.clone(), info: info.clone(), context, described });
-                self.effects.insert(id, def.clone());
+                self.effects.insert(id.clone(), def.clone());
+                listed.insert(id);
                 list.push(Arc::new(OfxEffect { def }));
             }
         }
@@ -114,13 +115,16 @@ impl Provider for OfxProvider {
     fn effects(&mut self) -> (Vec<Arc<dyn EffectPlugin>>, Vec<String>) {
         // every describe looks for new or changed binaries again
         let binaries = self.catalog.scan();
-        self.add(binaries, false)
+        self.add(binaries)
     }
     fn load(&mut self, path: &str) -> Result<(Vec<Arc<dyn EffectPlugin>>, Vec<String>), String> {
-        // the file or folder handed over, and whatever else appeared in the folders meanwhile
+        // The file or folder handed over, and whatever else appeared in the folders meanwhile.
+        // Every effect is listed, not only the ones new to this process: after a restart this
+        // process has described them all, but EffectCraft registers only what a start or a load
+        // lists (and keeps what it registered already).
         let mut binaries = self.catalog.add(Path::new(path))?;
         binaries.extend(self.catalog.scan());
-        Ok(self.add(binaries, true))
+        Ok(self.add(binaries))
     }
     fn destroy(&mut self, instance: u64) {
         effect::destroy(instance);

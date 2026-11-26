@@ -390,10 +390,11 @@ fn protocol_hello_describe_load_ping_and_shutdown() {
     assert!(effects.len() >= 20, "{d}");
     let ids: BTreeMap<String, bool> = effects.iter().filter_map(|e| Some((e["manifest"]["id"].as_str()?.to_string(), e["padding"].as_bool()?))).collect();
     assert!(ids.contains_key("ofx.org.filmcraft.test.RegionTest"));
-    // a load of what is known already brings nothing new; a path without plug-ins is an error
-    h.send(serde_json::json!({"op": "load", "path": test_plugins()}));
+    // a load lists what the folders hold (EffectCraft keeps what it registered already); a path
+    // without plug-ins is an error
+    h.send(serde_json::json!({"op": "load", "path": test_plugins().join("Invert.ofx.bundle")}));
     let again = h.reply();
-    assert!(again["op"] == "effects" && again["effects"].as_array().is_some_and(Vec::is_empty), "{again}");
+    assert!(again["op"] == "effects" && again["effects"].as_array().is_some_and(|e| e.len() == effects.len()), "{again}");
     h.send(serde_json::json!({"op": "load", "path": std::env::temp_dir().join("no-such-ofx-folder")}));
     assert_eq!(h.reply()["op"], "error");
     // a render of an effect it doesn't have, and junk, are errors; the helper carries on

@@ -11,7 +11,7 @@
 //! effects first renders.
 
 use std::collections::BTreeMap;
-use std::io::Read;
+use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -239,7 +239,10 @@ impl Catalog {
             description.plugins.len(),
             description.error.as_deref().map(|e| format!(" ({e})")).unwrap_or_default()
         );
-        self.cache.binaries.insert(key, Entry { size, modified, description: description.clone() });
+        // (a failure is tried again next time: it may have been a hang, or a licence not ready)
+        if description.error.is_none() {
+            self.cache.binaries.insert(key, Entry { size, modified, description: description.clone() });
+        }
         description
     }
 
@@ -286,36 +289,46 @@ fn describe_in_child(binary: &Path) -> Description {
         Ok(c) => c,
         Err(e) => return failed(format!("can't start the describing helper: {e}")),
     };
-    let Some(mut stdout) = child.stdout.take() else {
+    let Some(stdout) = child.stdout.take() else {
         return failed("no output from the describing helper".into());
     };
-    // read on a thread, so a large description can't fill the pipe while this one waits
-    let reader = std::thread::spawn(move || {
-        let mut b = Vec::new();
-        let _ = stdout.read_to_end(&mut b);
-        b
+    // The description is one line. It is read on a thread (a large one can't fill the pipe
+    // while this one waits), and the child is ended once it is in: some plug-ins keep the
+    // process from exiting (Red Giant's loader), or keep its stdout open from a process of their
+    // own, so neither the exit nor the end of the pipe can be waited for.
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        let mut line = Vec::new();
+        let _ = std::io::BufReader::new(stdout).read_until(b'\n', &mut line);
+        let _ = tx.send(line);
     });
     let start = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(s)) => break Some(s),
-            Ok(None) if start.elapsed() > DESCRIBE_TIMEOUT => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-            Err(_) => break None,
+    let mut exited: Option<(std::process::ExitStatus, Instant)> = None;
+    let line = loop {
+        match rx.recv_timeout(Duration::from_millis(20)) {
+            Ok(line) => break Some(line),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break None,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        if exited.is_none()
+            && let Ok(Some(status)) = child.try_wait()
+        {
+            exited = Some((status, Instant::now()));
+        }
+        // after an exit, a moment for the last of the output; else the time limit
+        let late = exited.is_some_and(|(_, at)| at.elapsed() > Duration::from_secs(2));
+        if late || start.elapsed() > DESCRIBE_TIMEOUT {
+            break None;
         }
     };
-    let out = reader.join().unwrap_or_default();
-    let Some(status) = status else {
-        return failed(format!("describing took longer than {} s", DESCRIBE_TIMEOUT.as_secs()));
-    };
-    match serde_json::from_slice::<Description>(&out) {
-        Ok(d) => d,
-        Err(_) if !status.success() => failed(format!("the plug-in stopped the describing helper ({status})")),
-        Err(e) => failed(format!("bad description: {e}")),
+    let _ = child.kill();
+    let _ = child.wait();
+    match (line, exited) {
+        (Some(line), _) if !line.is_empty() => {
+            serde_json::from_slice::<Description>(&line).unwrap_or_else(|e| failed(format!("bad description: {e}")))
+        }
+        (_, Some((status, _))) => failed(format!("the plug-in stopped the describing helper ({status})")),
+        _ => failed(format!("describing took longer than {} s", DESCRIBE_TIMEOUT.as_secs())),
     }
 }
 
@@ -338,7 +351,8 @@ pub fn describe_main(binary: &str) -> i32 {
     let ok = d.error.is_none();
     match serde_json::to_vec(&d) {
         Ok(b) => {
-            if out.write_all(&b).and_then(|_| out.flush()).is_err() {
+            // one line: the parent reads it and ends this process
+            if out.write_all(&b).and_then(|_| out.write_all(b"\n")).and_then(|_| out.flush()).is_err() {
                 return 2;
             }
         }

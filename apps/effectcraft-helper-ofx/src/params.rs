@@ -17,6 +17,8 @@ use crate::pixels::Geometry;
 const ASSUMED_SIZE: [f64; 2] = [1920.0, 1080.0];
 /// Bounds of sliders whose OFX range is unbounded (EffectCraft needs finite ones).
 const UNBOUNDED: f64 = 1e9;
+/// Most parameters an API 2 manifest may have.
+const MAX_PARAMS: usize = 1024;
 
 /// How EffectCraft hosts an OFX plug-in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -370,6 +372,13 @@ pub fn manifest(info: &PluginInfo, context: Context, id: String) -> Described {
             ParamKind::Parametric { .. } => hidden.push(format!("{} (a curve: the plug-in's default curve applies)", p.label)),
             ParamKind::Unsupported { ofx_type } => hidden.push(format!("{} ({ofx_type})", p.label)),
         }
+    }
+    // EffectCraft takes at most MAX_PARAMS: the first ones (inputs, then the plug-in's order)
+    // are shown, the others keep the plug-in's values
+    if params.len() > MAX_PARAMS {
+        let cut: Vec<String> = params.drain(MAX_PARAMS..).map(|p| p.name).collect();
+        slots.truncate(MAX_PARAMS);
+        hidden.push(format!("{} parameters past the first {MAX_PARAMS} ({}…)", cut.len(), cut.iter().take(5).cloned().collect::<Vec<_>>().join(", ")));
     }
     let grouping = info.grouping.split('/').map(str::trim).find(|s| !s.is_empty()).unwrap_or("");
     let category = if grouping.is_empty() { "OpenFX".to_string() } else { format!("OpenFX: {grouping}") };

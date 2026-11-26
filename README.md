@@ -1,0 +1,207 @@
+# ofx-bridge
+
+OpenFX (OFX) image-effect plug-ins in [EffectCraft](https://github.com/storytold/effectcraft),
+as a third-party add-on: **`effectcraft-helper-ofx`**, an *external effect helper* that speaks
+EffectCraft's helper protocol (version 1, `docs/external-helpers.md` in EffectCraft) and hosts
+OFX plug-ins in its own process. Nothing in EffectCraft changes; it is not part of EffectCraft
+and isn't supported by its maintainers or by any plug-in vendor.
+
+The OFX host itself is FilmCraft's (`apps/filmcraft-ofx-host` on FilmCraft's `ofx-hosting`
+branch), moved here as a library, **`ofx-core`**, with a thin protocol front-end per app:
+
+```
+EffectCraft ──(pipe: JSON lines)──▶ effectcraft-helper-ofx ──▶ ofx-core ──▶ .ofx plug-ins
+     ▲                                      │                      │
+     └──(frame exchange file: f32 RGBA)─────┘                      └─▶ CUDA / OpenCL / OpenGL
+FilmCraft ──(its own protocol, shared memory, GPU memory)──▶ filmcraft-ofx-host ──▶ ofx-core
+```
+
+## Install
+
+1. Build it (Rust 1.99 or newer; on Windows the Visual Studio C++ build tools):
+   `cargo build --release` → `target/release/effectcraft-helper-ofx.exe`.
+2. Copy **`effectcraft-helper-ofx.exe`** into the **`helpers`** folder next to `effectcraft.exe`
+   (create it), or into `helpers` in EffectCraft's settings folder, or into a folder named in
+   `EFFECTCRAFT_HELPER_PATH`.
+3. Install your plug-ins' OFX versions with their installers (Windows:
+   `C:\Program Files\Common Files\OFX\Plugins`; macOS `/Library/OFX/Plugins`; Linux
+   `/usr/OFX/Plugins`). Other folders: `OFX_PLUGIN_PATH` / `EFFECTCRAFT_OFX_PATH`, or
+   Effect ▸ Load Plug-ins Through Helper….
+4. In EffectCraft, **Effect ▸ Scan for Effect Helpers** (or start it with `EFFECTCRAFT_HELPERS=1`).
+   The effects appear in Effects & Presets under **OpenFX: _vendor_**, with ids `ofx.<OFX
+   identifier>`.
+
+`effectcraft-helper-ofx --list` prints the effects it finds; `--describe <binary>` prints one
+binary's description as JSON.
+
+### Settings and files
+
+The helper keeps its files in the folder EffectCraft gives it (`EFFECTCRAFT_HELPER_STATE_DIR`):
+
+| File | What |
+|---|---|
+| `ofx-descriptions.json` | Each binary's description, by path, size and modification time. Each new or changed binary is described once in a throw-away copy of the helper, so a plug-in that crashes or hangs while it loads costs only its own effects. |
+| `ofx-helper.json` | `{"folders": [...], "standard_folder": true, "gpu": "cuda,opencl,opengl"}`: folders handed over with Load Plug-ins Through Helper (searched again at every launch), whether the standard folder is searched, and the GPU APIs plug-ins may use (`cpu`: none). |
+
+| Variable | What |
+|---|---|
+| `EFFECTCRAFT_OFX_LINEAR=1` | The project uses Linearize Working Space: pixel values are linear light (see Colour). |
+| `EFFECTCRAFT_OFX_PATH`, `OFX_PLUGIN_PATH` | More plug-in folders. |
+| `OFX_GPU` | `cuda`, `opencl`, `opengl` (comma-separated) or `cpu`, as `gpu` above. |
+| `EFFECTCRAFT_OFX_HOST_NAME` | The host name told to plug-ins (default `org.effectcraft.EffectCraft`), for plug-ins that only run in hosts they know. |
+| `EFFECTCRAFT_OFX_DEBUG=1` | Debug log on stderr (EffectCraft's log), with per-frame timings. |
+
+## What works
+
+| OFX | In EffectCraft |
+|---|---|
+| Filter and General contexts | An effect on the layer (`Source` = the layer with its masks and the effects above). |
+| Extra input clips (mattes, masks, backgrounds) | A **layer** parameter per clip, first in the list, named after the clip; the layer comes through `layer_input`, effects and masks applied, on the frame's grid. |
+| Generator context | An effect that replaces the layer's pixels (put it on a solid). |
+| Transition context | An effect with a **Transition To** layer parameter and the plug-in's own `Transition` (0–1) to animate: from this layer to that one (transparent when none is chosen), like EffectCraft's own transition effects. Id `ofx.<id>.transition` when the plug-in is also an effect. |
+| Retimer context | An effect with **Speed (%)** and **Offset (frames)**: the plug-in makes the layer's frame at `time × speed + offset` (its `SourceTime`) from the frames around it. Id `ofx.<id>.retimer` when the plug-in is also an effect. |
+| Temporal clip access | The frames a plug-in says it needs (`GetFramesNeeded`, up to 16 nearest) come through `input_at` before it renders; others it asks for while rendering are fetched on demand. |
+| Values at other times (`getValueAtTime`, derivatives, integrals) | EffectCraft's own keyframes and expressions, through `params_at`. |
+| Region of definition beyond the layer (glows, shadows) | `padding`: the frame grows by what the plug-in draws past the layer, up to half the layer per side (4096 px at most). |
+| Parameters | double / integer → slider (integer: whole numbers; 2D / 3D: one slider per component), angle → angle, boolean → checkbox, choice → popup, 2D position (`XY` types) → point, 3D position (`XYZ`) → point3, RGB / RGBA → colour, string → text, custom → hidden text, secret → hidden (its value as JSON). Group paths are set (`group`). Keyframes, expressions and Effect Controls work as for any effect. |
+| Push buttons | A checkbox **“<label> (toggle to press)”**: each change of its value (on or off) presses the button once, at the next render. |
+| Values the plug-in sets itself (in reaction to an edit, from a button) | Kept in the helper while you don't change that parameter in EffectCraft (only changed values are sent). They aren't written to the project. |
+| GPU (OFX 1.5 CUDA, OpenCL buffers, OpenGL) | Plug-ins that support one render on it: the helper uploads the frame from the exchange file and downloads the result. CUDA first, then OpenCL, then OpenGL (a plug-in that *needs* an API gets it). |
+| Bit depths | Plug-ins that don't take float pictures get 8- / 16-bit / half pictures, converted by the helper. |
+| Colour management (OFX 1.5) | See below. |
+| Messages | Errors a plug-in posts during a failed render are part of EffectCraft's ⚠ message; all messages go to EffectCraft's log. |
+
+### Colour
+
+EffectCraft's frames are premultiplied RGBA `f32` in the project's working values. A default
+project is not colour managed: its values are display-referred, **sRGB-encoded** (Rec. 709
+primaries). With Project Settings ▸ Linearize Working Space they are **linear light**. The helper
+protocol doesn't say which, so the helper assumes the default; set `EFFECTCRAFT_OFX_LINEAR=1` when
+your project is linear.
+
+- Plug-ins **without** colour management get the working values unchanged (like an editing
+  host's sRGB-encoded timeline values, which these plug-ins are tuned on).
+- Plug-ins **with** OFX 1.5 colour management are offered the native config's **Core** style
+  (Basic to Basic-only plug-ins; none to plug-ins listing only configs other than
+  `ofx-native-v1.5_aces-v1.3_ocio-v2.3`). Each input is sent in the first colourspace of the
+  plug-in's preferences the helper can make — sRGB-encoded (`srgb_tx`, `srgb_display`,
+  `ofx_display_sdr`…), linear (`lin_rec709_srgb`, `ofx_scene_linear`, `scene_linear`…) or raw —
+  else in the working values, named as such; the display is `srgb_display`
+  (`ofx_display_sdr` in Basic). The output is converted back from the colourspace the plug-in
+  says it produced.
+
+### Hot install
+
+- **Describe and load rescan** the plug-in folders; a new or changed binary is described then.
+- **New plug-ins while EffectCraft runs:** Effect ▸ **Load Plug-ins Through Helper…** and pick the
+  plug-in or its folder (or the whole OFX folder): the helper answers with the effects that are
+  new, and EffectCraft registers them at once. Picked folders are remembered for the next launch.
+- Effect ▸ Scan for Effect Helpers does **not** pick up new plug-ins while the helper runs:
+  EffectCraft doesn't start a helper that is running again. After a restart of the helper (for
+  example after a plug-in crashed it) EffectCraft re-describes it but registers only effects
+  loaded through `load` again; the others appear at EffectCraft's next launch.
+- An **updated** binary is described again, but a binary already loaded into the running helper
+  stays loaded until the helper restarts (OFX binaries can't be unloaded safely); removed
+  plug-ins' effects stay registered until EffectCraft restarts (EffectCraft can't unregister
+  effects).
+
+## What doesn't work (and why)
+
+What EffectCraft's helper protocol can't carry, compared with FilmCraft's own integration:
+
+| | FilmCraft (`filmcraft-ofx-host`) | EffectCraft (`effectcraft-helper-ofx`) |
+|---|---|---|
+| Overlays (on-screen controls, OFX interacts, Draw Suite, OpenGL) | drawn on the Program monitor, interactive | **not possible**: the protocol has no drawing or pointer events. Position parameters still get EffectCraft's own point handles. |
+| Parameter interacts (custom controls in Effect Controls) | canvas under the row | **not possible**; the parameter's value is shown if it has a type EffectCraft shows. |
+| Parametric parameters (curves) | curve editor, animated | **not shown**: no curve type in plug-in API 2; the plug-in's default curve applies. |
+| Custom parameters | read-only text | hidden text (kept with the project, not editable). |
+| Groups and pages | twirls / pages | flat list; the group path is set (informational in API 2). |
+| Push buttons | buttons, plug-in dialogs, questions | checkbox that presses once per change; a plug-in's questions are answered No; a dialog it opens is its own window and blocks the render until it closes (EffectCraft's render timeout applies). |
+| Values and keyframes a plug-in sets | written to the project (undoable) | **kept in the helper only** (the protocol can't change EffectCraft's values); lost when the helper restarts. |
+| Live parameter state (disable / hide / relabel, changing choice options) | follows the plug-in | **not possible**: a manifest is fixed when it is registered. |
+| Keyframe times (`getNumKeys`, `getKeyTime`) | exact | none (EffectCraft doesn't send them); values at other times are exact. |
+| Progress bars, cancel | Events panel, cancel | log only. |
+| GPU zero-copy (plug-in renders straight from the compositor's GPU memory) | yes (Vulkan / DX12 export, CUDA / OpenCL / OpenGL import) | **no**: pixels travel through the CPU exchange file; GPU plug-ins render from an upload (cost below). |
+| Colour | the sequence's working space, many colourspaces converted | sRGB-encoded or linear Rec. 709 only, chosen by an environment variable (the protocol doesn't carry the project's colour settings). |
+| Pixel aspect, fields | anamorphic media, progressive | square pixels, progressive. |
+| Crash isolation | one helper process per binary | one helper for all binaries: a crash stops every OFX effect until EffectCraft restarts the helper (next render); an effect that crashes it 3 times is turned off by EffectCraft. Loading (describing) is isolated per binary. |
+| Nested renders | — | a frame the plug-in asks for *during* its render whose layer has another OFX effect can't be made (that inner render fails); frames it announces with `GetFramesNeeded`, and other layers, are fetched before it renders and are fine. |
+| Transitions between two clips | transition at a cut | an effect on the outgoing layer with a target layer, animated by hand. |
+| Retimers | follow the clip's speed and time remapping | speed and offset parameters (EffectCraft's time remapping of the layer applies before the effect). |
+
+### GPU cost
+
+The protocol moves pixels through a file. For a GPU plug-in the helper uploads the frame from it
+and downloads the result. Measured with the OpenFX SDK's GPUGain at 1920 × 1080 (RTX 4060 Ti,
+release build, `cargo test --release -p effectcraft-helper-ofx --test it protocol_gpu -- --nocapture`):
+
+| | helper's render step (upload, render, download) | helper's work for the frame | the whole request, pipe and exchange file included |
+|---|---|---|---|
+| CUDA | see `docs/measurements.md` | | |
+| CPU | | | |
+
+## Layout
+
+| Path | What |
+|---|---|
+| `crates/ofx-core` | The OFX host as a library (from FilmCraft): suites, properties, parameters, CUDA / OpenCL / OpenGL, colour management, overlays, depth conversion. `frontend::Frontend` is what an app answers during a request; `Host` is the API. |
+| `crates/ofx-protocol` | The core's data model, which is FilmCraft's helper protocol (`PluginInfo`, `RenderRequest`, …). |
+| `apps/effectcraft-helper-ofx` | EffectCraft's front-end: the helper program. `catalog.rs` (finding and describing binaries), `params.rs` (OFX parameters ⇄ plug-in API 2), `effect.rs` (instances, padding, renders), `pixels.rs`, `colour.rs`. |
+| `apps/filmcraft-ofx-host` | FilmCraft's front-end on the same core: the `filmcraft-ofx-host` program FilmCraft runs, behaving as on FilmCraft's branch. |
+
+### Moving FilmCraft to the shared core
+
+FilmCraft's branch keeps its own copy for now. To switch it:
+
+1. In FilmCraft's workspace, depend on this repository's crates by git (pinned rev):
+   `ofx-protocol` in place of `crates/ofx-protocol` (rename the import `filmcraft_ofx_protocol`
+   → `ofx_protocol`, or keep the old name with `package = "ofx-protocol"`), and
+   `filmcraft-ofx-host` built from `apps/filmcraft-ofx-host` here (or keep the app in FilmCraft:
+   it is `main.rs`, `io.rs` and `parent.rs` on top of `ofx-core`).
+2. Delete FilmCraft's `apps/filmcraft-ofx-host/src/{animation,cuda,depth,device,draw,ffi,gl,handles,host,objects,opencl,props,region,shm,stdio,suites}.rs`
+   and `crates/ofx-protocol`.
+3. Differences from FilmCraft's copy (commit `729812f`): `crate::io` calls are
+   `ofx_core::frontend` calls (`io::Pipe` implements `Frontend`; `main` wraps each request in
+   `with_frontend`), a `Host` may load several binaries, `Host::set_values_at_any_time`,
+   `Host::with_gpu_spec`, `set_identity` (FilmCraft sets `org.filmcraft.FilmCraft`) and `OFX_GPU`
+   besides `FILMCRAFT_OFX_GPU`. FilmCraft's behaviour is unchanged.
+4. Changes to the host are then made here, once, for both apps.
+
+## Tests
+
+```sh
+cargo test -- --test-threads=1          # GPU tests run one at a time
+```
+
+- Unit tests: the parameter mapping, pixel layout, colour conversions, frames needed.
+- `apps/effectcraft-helper-ofx/tests/it`: end to end through **EffectCraft's own helper host**
+  (`effectcraft_helper_host::scan_paths`, `plugin(id).render_v2`, as EffectCraft runs it) and the
+  real helper with the OpenFX SDK examples and FilmCraft's test plug-ins: CPU filter (8-bit
+  conversion), parameters, padding from the region of definition, transition to a chosen layer,
+  retimer from the frames around the source time, generator and its button, values at other
+  times through `params_at`, colour preferences, GPU (CUDA) against CPU; and the raw protocol
+  (hello, version check, describe, load, errors, ping, shutdown, renders through an exchange file).
+- The plug-ins come from FilmCraft: `cargo xtask ofx-test-plugins --out <dir>` there, then
+  `OFX_BRIDGE_TEST_PLUGINS=<dir>` (default `../test-plugins` next to this repository).
+
+## License and attributions
+
+MIT OR Apache-2.0 (`LICENSE-MIT`, `LICENSE-APACHE`), as FilmCraft's code it comes from
+(Copyright (c) 2026 ArtCraft Team and the FilmCraft contributors).
+
+- **OpenFX** 1.5 headers (`ofxCore.h`, `ofxImageEffect.h`, `ofxParam.h`, `ofxProperty.h`,
+  `ofxInteract.h`, `ofxDrawSuite.h`, `ofxGPURender.h`, `ofxColour.h`, `ofxKeySyms.h` and the other
+  suite headers; https://github.com/AcademySoftwareFoundation/openfx): the C structs, suite
+  layouts and the action, property, status and key-symbol names and values are transcribed by
+  hand in `crates/ofx-core` — Copyright (c) 2025, OpenFX and contributors to the OpenFX project.
+  **BSD-3-Clause**, see `LICENSE-OpenFX.txt`.
+- **Khronos** OpenGL API Registry (`gl.xml`) and OpenCL headers (`CL/cl.h`, `CL/cl_ext.h`): the
+  entry points and constants in `crates/ofx-core/src/gl.rs` and `opencl.rs` — Copyright The
+  Khronos Group Inc. **Apache-2.0**, see `LICENSE-APACHE`.
+- The CUDA driver API and WGL entry points are declared from their public signatures; drivers are
+  loaded at run time and no NVIDIA or Microsoft code or header is included.
+- **EffectCraft**'s `effectcraft-helper-host` and `effectcraft-effects` crates (MIT OR
+  Apache-2.0) are git dependencies, pinned to the revision tested (`ff41f29c`).
+- No plug-in is bundled. Nothing is copied from the unofficial
+  [ec-extension-ofx](https://github.com/glumbis/ec-extension-ofx) (read for its lessons only:
+  describing binaries apart, remembering load paths).
