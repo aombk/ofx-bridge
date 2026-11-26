@@ -506,6 +506,9 @@ impl Clip {
         p.set_str("OfxImageClipPropFieldOrder", "OfxFieldNone");
         p.set_int("OfxImageClipPropContinuousSamples", 0);
         p.set_str("OfxImageClipPropColourspace", "");
+        // DaVinci Resolve's extension (its name is the macro's own): the image is a thumbnail.
+        // Dehancer reads it, and without it posts an error and leaves the picture alone.
+        p.set_int(RESOLVE_THUMBNAIL, 0);
     }
 
     /// Whether images go to the plug-in as alpha alone (`kOfxImageEffectPropComponents`).
@@ -549,15 +552,17 @@ impl Clip {
         p.set_str("OfxImageEffectPropPreMultiplication", "OfxImageAlphaPremultiplied");
         p.set_doubles("OfxImageEffectPropRenderScale", &img.render_scale);
         p.set_double("OfxImagePropPixelAspectRatio", img.pixel_aspect);
-        // CPU address, CUDA device pointer or OpenCL buffer (`cl_mem`); never an OpenCL image.
+        // CPU address, CUDA device pointer or OpenCL buffer (`cl_mem`); never an OpenCL image, so
+        // `OfxImageEffectPropOpenCLImage` isn't defined: plug-ins that find it (even NULL) take
+        // the image for an OpenCL image (greyscalelabs Nano crashed on it).
         p.set_ptr("OfxImagePropData", img.data as *const c_void);
-        p.set_ptr("OfxImageEffectPropOpenCLImage", std::ptr::null());
         p.set_ints("OfxImagePropBounds", &img.bounds);
         p.set_ints("OfxImagePropRegionOfDefinition", &img.rod);
         p.set_int("OfxImagePropRowBytes", img.row_bytes);
         // FilmCraft renders whole progressive frames (`kOfxImageClipPropFieldOrder` is none)
         p.set_str("OfxImagePropField", "OfxFieldNone");
         p.set_str("OfxImagePropUniqueIdentifier", &format!("{}@{time}", self.name));
+        p.set_int(RESOLVE_THUMBNAIL, 0);
         // colour management: the image is in its clip's colourspace (none on masks)
         if let Some(cs) = self.props.string("OfxImageClipPropColourspace").filter(|s| !s.is_empty()) {
             p.set_str("OfxImageClipPropColourspace", &cs);
@@ -565,6 +570,9 @@ impl Clip {
         Some(p)
     }
 }
+
+/// DaVinci Resolve's `kOfxImageClipPropThumbnail` (on clips and images): never a thumbnail here.
+const RESOLVE_THUMBNAIL: &str = "kOfxImageClipPropThumbnail";
 
 /// Whether a clip that lists `supported` components takes alpha alone: it lists alpha and not
 /// RGBA (a clip that lists nothing takes RGBA).

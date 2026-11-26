@@ -46,13 +46,13 @@ impl Context {
             _ => None,
         }
     }
-    /// The input clip that is the layer itself.
-    pub fn main_clip(self) -> Option<&'static str> {
-        match self {
-            Context::Effect | Context::Retimer => Some("Source"),
-            Context::Transition => Some("SourceFrom"),
-            Context::Generator => None,
+    /// The input clip of `info` that is the layer itself: `Source` (`SourceFrom` in a
+    /// transition), or the plug-in's first input when it names none so ([`ofx_core::host::main_input`]).
+    pub fn main_clip(self, info: &PluginInfo) -> Option<String> {
+        if self == Context::Generator {
+            return None;
         }
+        ofx_core::host::main_input(&info.context, info.clips.iter().map(|c| (c.name.as_str(), c.is_mask)))
     }
 }
 
@@ -242,9 +242,9 @@ pub fn manifest(info: &PluginInfo, context: Context, id: String) -> Described {
         let offset = slider(0.0, None, None, Some(-100.0), Some(100.0), 2, false);
         push(&mut params, &mut slots, id, "Offset (frames)".into(), String::new(), offset, Slot::RetimeOffset);
     }
-    let main = context.main_clip();
+    let main = context.main_clip(info);
     for c in &info.clips {
-        if c.name == "Output" || Some(c.name.as_str()) == main || (context == Context::Transition && c.name == "SourceTo") {
+        if c.name == "Output" || Some(&c.name) == main.as_ref() || (context == Context::Transition && c.name == "SourceTo") {
             continue;
         }
         let id = param_id(&format!("clip_{}", c.name), &mut taken);

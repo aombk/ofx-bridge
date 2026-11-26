@@ -57,7 +57,7 @@ The helper keeps its files in the folder EffectCraft gives it (`EFFECTCRAFT_HELP
 | `EFFECTCRAFT_OFX_PATH`, `OFX_PLUGIN_PATH` | More plug-in folders. |
 | `OFX_GPU` | `cuda`, `opencl`, `opengl` (comma-separated) or `cpu`, as `gpu` above. |
 | `EFFECTCRAFT_OFX_HOST_NAME` | The host name told to plug-ins (default `org.effectcraft.EffectCraft`), for plug-ins that only run in hosts they know. |
-| `EFFECTCRAFT_OFX_DEBUG=1` | Debug log on stderr (EffectCraft's log), with per-frame timings. |
+| `EFFECTCRAFT_OFX_DEBUG=1` | Debug log on stderr (EffectCraft's log), with per-frame timings; `trace`: also every property a plug-in reads or sets (to find out why one fails). |
 
 ## What works
 
@@ -81,23 +81,35 @@ The helper keeps its files in the folder EffectCraft gives it (`EFFECTCRAFT_HELP
 
 ### Checked in EffectCraft
 
-EffectCraft `ff41f29c`, release build, Windows 10 / RTX 4060 Ti, helper in `helpers/`, driven over
-its control channel (`effect.helpers.scan`, `effect.apply` on an adjustment layer over the demo
-project, `render.frame`, `effect.plugins.list` for errors):
+EffectCraft `225ab2f0`, release build, Windows 10 / RTX 4060 Ti, helper installed in the settings
+folder (`%APPDATA%\EffectCraft\helpers`), driven over its control channel (`effect.helpers.scan`,
+`file.openDemoProject`, `effect.apply` on an adjustment layer over the demo comp, `prop.set`,
+`render.frame` at 6 s, 960 × 540, compared with the frame without the effect;
+`effect.plugins.list` for errors):
 
-| Plug-in | Result |
-|---|---|
-| String Theory Caustic Light | renders on **CUDA** (its 1024 first parameters shown, of 4711) |
-| ia pixelArt | renders on **CUDA** |
-| Red Giant Mojo II | renders (CPU path), grades the picture |
-| Frischluft Depth Of Field | renders (CPU path; trial watermark) |
-| OpenFX SDK Invert (Support) | loaded while the app ran (Load Plug-ins Through Helper), rendered |
+| Plug-in | Set | Result |
+|---|---|---|
+| Dehancer Pro 7.3.1 | defaults | renders on **CUDA**, film look and grain. Needed a host fix: it reads Resolve's `kOfxImageClipPropThumbnail`, and without it posted an error and passed the picture through. |
+| greyscalelabs Nano 1.1.3 | defaults, Show Depth Map, Bypass, input B | **no crash any more, but the output is empty** (transparent; CUDA and CPU alike, no message posted). Host fix: its inputs are named `A` / `B`, not `Source`; it got no image and crashed (access violation reading 0x28), now `A` is the layer. The empty output is unexplained: the plug-in validates a licence (trial, network) and reads Resolve-only properties; it likely only works in Resolve. |
+| Topaz Video AI: Enhance | AI model Proteus | renders (CPU path), picture unchanged: “Video AI for DaVinci Resolve requires an active license. Please login using the Topaz Video AI application” (in the log). Not logged in here. |
+| Topaz Video AI: Frame Interpolation | Slow Motion 2× | the same (licence). |
+| ia glitch | Block and VHS on | renders on **CUDA**, glitched |
+| ia lineGen | defaults | renders on **CUDA**, lines drawn |
+| ia pixelCam | defaults | renders on **CUDA**, pixel-camera zoom |
+| Frischluft Out Of Focus | defaults | renders (CPU path); trial watermark |
+| DaVinci Resolve OpenFX Renderer | defaults | **fails**: “render failed (out of memory): Resolve Plugin start process failed 2 command "…\DaVinci Resolve\Resolve.exe" -plugin …”. It renders by starting Resolve itself; Resolve isn't installed here (only `Resolve.exe.BAK`). |
+| Red Giant Magic Bullet Looks | defaults | renders (CPU path), unchanged: the look is empty; a look is built in the Looks window, which a parameter can't open here. |
+| Red Giant Cosmo II | Skin Sample (the demo's blue), Show Selection | renders (CPU path), shows the selection. With defaults it changes nothing: its skin sample is black and the demo has no skin. |
+| Red Giant Magic Bullet Film | Vignette 60 | renders (CPU path), film look and vignette |
+| Red Giant Renoiser | Grain Amount 100 | renders (CPU path), grain |
 
-39 effects registered from the standard folder plus the loaded one. Described but not tried:
-Dehancer Pro, Nano, Cosmo II, Magic Bullet Looks / Film / Renoiser, Topaz, ia glitch / lineGen /
-pixelCam, Out Of Focus, the DaVinci Resolve renderer. Red Giant Universe and Neat Video list no
-plug-ins (they accept only hosts they know; `EFFECTCRAFT_OFX_HOST_NAME` exists for that, but
-using another product's host name is the user's call).
+Earlier (EffectCraft `ff41f29c`): String Theory Caustic Light and ia pixelArt render on CUDA, Red
+Giant Mojo II and Frischluft Depth Of Field (trial watermark) on the CPU, the OpenFX SDK's Invert
+loaded while the app ran. Nano crashing its worker in the first run showed the crash containment
+at work: three renders failed with the crash's location, ia glitch rendered right after in the
+same helper, and EffectCraft never restarted the helper. Red Giant Universe and Neat Video list no
+plug-ins (they accept only hosts they know; `EFFECTCRAFT_OFX_HOST_NAME` exists for that, but using
+another product's host name is the user's call).
 
 ### Colour
 
@@ -155,7 +167,7 @@ What EffectCraft's helper protocol can't carry, compared with FilmCraft's own in
 | GPU zero-copy (plug-in renders straight from the compositor's GPU memory) | yes (Vulkan / DX12 export, CUDA / OpenCL / OpenGL import) | **no**: pixels travel through the CPU exchange file; GPU plug-ins render from an upload (cost below). |
 | Colour | the sequence's working space, many colourspaces converted | sRGB-encoded or linear Rec. 709 only, chosen by an environment variable (the protocol doesn't carry the project's colour settings). |
 | Pixel aspect, fields | anamorphic media, progressive | square pixels, progressive. |
-| Crash isolation | one helper process per binary | **the same**: one worker process per binary. A plug-in that crashes (or exits, or hangs past 90 % of `EFFECTCRAFT_HELPER_TIMEOUT`) fails that render with an `error` (⚠ on the effect, “the plug-in's worker process (X.ofx) failed: it crashed with 0xC0000005 (access violation)…”); the next render starts a new worker, and every other effect keeps rendering; EffectCraft never sees the helper stop, so it doesn't restart it or turn the effect off. A binary that crashes 3 times in a row is left alone for 30 s. What a plug-in set itself (values, see above) is lost with its worker. Describing is isolated per binary too. |
+| Crash isolation | one helper process per binary | **the same**: one worker process per binary. A plug-in that crashes (or exits, or hangs past 90 % of `EFFECTCRAFT_HELPER_TIMEOUT`) fails that render with an `error` (⚠ on the effect, “the plug-in's worker process (X.ofx) failed: it crashed with 0xC0000005 (access violation) in X.ofx+0x32D50 reading 0x28…”, with a stack trace in EffectCraft's log); the next render starts a new worker, and every other effect keeps rendering; EffectCraft never sees the helper stop, so it doesn't restart it or turn the effect off. A binary that crashes 3 times in a row is left alone for 30 s. What a plug-in set itself (values, see above) is lost with its worker. Describing is isolated per binary too. |
 | Nested renders | — | **work**: a frame a plug-in asks for during its render whose layer has another OpenFX effect (same plug-in or not) is rendered by another worker while the first waits (the protocol's nested `render`, up to 16 deep; a binary gets a second worker for that, which ends after 5 idle minutes). |
 | Transitions between two clips | transition at a cut | an effect on the outgoing layer with a target layer, animated by hand. |
 | Retimers | follow the clip's speed and time remapping | speed and offset parameters (EffectCraft's time remapping of the layer applies before the effect). |

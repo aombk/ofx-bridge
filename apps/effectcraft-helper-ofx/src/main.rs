@@ -97,7 +97,7 @@ impl OfxProvider {
                 if !described.hidden.is_empty() {
                     log::debug!("{id}: not shown: {}", described.hidden.join(", "));
                 }
-                let def = Arc::new(EffectDef { binary: binary.clone(), info: info.clone(), context, described });
+                let def = Arc::new(EffectDef { binary: binary.clone(), info: info.clone(), context, described, main: context.main_clip(info) });
                 self.effects.insert(id.clone(), def.clone());
                 listed.insert(id);
                 list.push(Arc::new(OfxEffect { def }));
@@ -158,6 +158,8 @@ fn list() -> i32 {
 /// router starts it and passes it requests for those effects only.
 fn worker(binary: &str) -> i32 {
     ofx_core::stdio::die_with_parent();
+    // a crash says where it happened, on stderr (the router quotes it)
+    ofx_core::crash::report_crashes();
     // Keep stdout for the protocol; whatever plug-ins print goes to stderr.
     let (input, output) = match ofx_core::stdio::protocol_streams() {
         Ok(s) => s,
@@ -182,7 +184,12 @@ fn worker(binary: &str) -> i32 {
 
 fn main() {
     let _ = log::set_logger(&StderrLog);
-    log::set_max_level(if std::env::var_os("EFFECTCRAFT_OFX_DEBUG").is_some() { log::LevelFilter::Debug } else { log::LevelFilter::Info });
+    log::set_max_level(match std::env::var("EFFECTCRAFT_OFX_DEBUG").as_deref() {
+        // every property a plug-in reads or sets, for finding out why one fails
+        Ok("trace") => log::LevelFilter::Trace,
+        Ok(_) => log::LevelFilter::Debug,
+        Err(_) => log::LevelFilter::Info,
+    });
     ofx_core::set_identity(identity());
     let args: Vec<String> = std::env::args().collect();
     let code = match (args.get(1).map(String::as_str), args.get(2)) {

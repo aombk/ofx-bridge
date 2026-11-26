@@ -240,6 +240,31 @@ fn connected_inputs(context: &str) -> &'static [&'static str] {
     if context == TRANSITION.1 { &["SourceFrom", "SourceTo"] } else { &["Source"] }
 }
 
+/// The input clip that is the layer itself, for a plug-in whose input clips are `clips` (names
+/// and whether each is a mask), in `context` (short name). The standard's `Source` (`SourceFrom`
+/// in a transition); a filter, General or retimer plug-in that names its inputs otherwise
+/// (greyscalelabs Nano: `A` and `B`) gets its first input that isn't a mask, as editing hosts
+/// do; a generator has none.
+pub fn main_input<'a>(context: &str, clips: impl IntoIterator<Item = (&'a str, bool)> + Clone) -> Option<String> {
+    let standard = match context {
+        c if c == TRANSITION.1 => "SourceFrom",
+        "Generator" => return None,
+        _ => "Source",
+    };
+    if context == TRANSITION.1 || clips.clone().into_iter().any(|(name, _)| name == standard) {
+        return Some(standard.to_string());
+    }
+    let inputs = clips.into_iter().filter(|(name, _)| *name != "Output");
+    let mut masks = Vec::new();
+    for (name, mask) in inputs {
+        if !mask {
+            return Some(name.to_string());
+        }
+        masks.push(name);
+    }
+    masks.first().map(|m| m.to_string())
+}
+
 impl Default for Host {
     fn default() -> Self {
         Host::new()
@@ -477,11 +502,14 @@ impl Host {
         set_instance_colour(props, colour.as_ref());
         // Optional inputs are connected per render, when FilmCraft sends them an image.
         let inputs = connected_inputs(context);
-        for c in lock(&effect.clips).iter() {
-            let connected = c.name == "Output" || inputs.contains(&c.name.as_str());
+        let clips = lock(&effect.clips);
+        let main = main_input(context, clips.iter().map(|c| (c.name.as_str(), c.props.int("OfxImageClipPropIsMask") == Some(1))));
+        for c in clips.iter() {
+            let connected = c.name == "Output" || inputs.contains(&c.name.as_str()) || main.as_deref() == Some(c.name.as_str());
             c.set_instance_props(connected, project.frame_rate.max(1.0), project.duration, p.depth);
             c.props.set_double("OfxImagePropPixelAspectRatio", par);
         }
+        drop(clips);
         let status = call(p.entry, "OfxActionCreateInstance", effect.handle(), None, None);
         if !ok(status) {
             return Err(format!("{plugin} refused to create an instance ({})", status_name(status)));
@@ -2396,6 +2424,13 @@ mod tests {
         assert_eq!(connected_inputs("Transition"), &["SourceFrom", "SourceTo"]);
         assert_eq!(connected_inputs("Generator"), &["Source"]);
         assert_eq!(connected_inputs("Retimer"), &["Source"]);
+        // the layer's clip when a plug-in doesn't name one Source
+        let clips = [("Output", false), ("Matte", true), ("A", false), ("B", false)];
+        assert_eq!(main_input("Filter", clips).as_deref(), Some("A"));
+        assert_eq!(main_input("Filter", [("Source", false), ("A", false)]).as_deref(), Some("Source"));
+        assert_eq!(main_input("General", [("Output", false), ("Matte", true)]).as_deref(), Some("Matte"));
+        assert_eq!(main_input("Transition", clips).as_deref(), Some("SourceFrom"));
+        assert_eq!(main_input("Generator", clips), None);
         // the parameters the host moves along with time
         assert_eq!(host_param("Transition"), Some("Transition"));
         assert_eq!(host_param("Retimer"), Some("SourceTime"));

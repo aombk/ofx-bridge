@@ -20,6 +20,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use effectcraft_helper_host::protocol::{MAGIC, MAX_LINE, PROTOCOL_VERSION, RemoteEffect, Reply, Request, reply_line};
@@ -70,6 +71,8 @@ struct Worker {
     child: Child,
     stdin: ChildStdin,
     lines: Receiver<Line>,
+    /// The first line of its crash report on stderr, when it wrote one.
+    crash: Arc<Mutex<Option<String>>>,
     /// Serving a request (waiting for an answer to its own question, maybe).
     busy: bool,
     /// Instances it has rendered: it keeps what the plug-in set itself for them.
@@ -93,7 +96,7 @@ impl Worker {
     fn start(binary: &str, frames: &str) -> Result<Worker, String> {
         let exe = std::env::current_exe().map_err(|e| format!("can't find this program: {e}"))?;
         let mut cmd = Command::new(exe);
-        cmd.arg(WORKER_ARG).arg(binary).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
+        cmd.arg(WORKER_ARG).arg(binary).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -101,7 +104,7 @@ impl Worker {
             cmd.creation_flags(0x0800_0000);
         }
         let mut child = cmd.spawn().map_err(|e| format!("can't start a worker: {e}"))?;
-        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        let (Some(stdin), Some(stdout), Some(stderr)) = (child.stdin.take(), child.stdout.take(), child.stderr.take()) else {
             let _ = child.kill();
             let _ = child.wait();
             return Err("a worker's pipes are unavailable".into());
@@ -110,7 +113,9 @@ impl Worker {
         let label = Path::new(binary).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         // Read on a thread: some plug-ins hand the pipe to processes of their own, so its end
         // can't be relied on to see a worker exit (the exit is watched too).
+        let l2 = label.clone();
         let reader = std::thread::Builder::new().name(format!("ofx-worker {label}")).spawn(move || {
+            let label = l2;
             let mut r = BufReader::with_capacity(1 << 16, stdout);
             loop {
                 let mut buf = Vec::new();
@@ -133,7 +138,31 @@ impl Worker {
                 }
             }
         });
-        if let Err(e) = reader {
+        // Its stderr goes on to EffectCraft's log, whatever it holds; the head of a crash report
+        // is kept for the error message.
+        let crash = Arc::new(Mutex::new(None));
+        let keep = crash.clone();
+        let errors = std::thread::Builder::new().name(format!("ofx-worker-err {label}")).spawn(move || {
+            let mut r = BufReader::new(stderr);
+            let mut err = std::io::stderr();
+            loop {
+                let mut buf = Vec::new();
+                match (&mut r).take(1 << 20).read_until(b'\n', &mut buf) {
+                    Ok(0) | Err(_) => return,
+                    Ok(_) => {
+                        let _ = err.write_all(&buf);
+                        let line = String::from_utf8_lossy(&buf);
+                        if let Some(head) = line.trim_end().strip_prefix(ofx_core::crash::CRASH_PREFIX).and_then(|l| l.strip_prefix(" exception "))
+                            && let Ok(mut c) = keep.lock()
+                            && c.is_none()
+                        {
+                            *c = Some(head.to_string());
+                        }
+                    }
+                }
+            }
+        });
+        if let Err(e) = reader.and(errors) {
             let _ = child.kill();
             let _ = child.wait();
             return Err(format!("can't start a reader thread: {e}"));
@@ -143,6 +172,7 @@ impl Worker {
             child,
             stdin,
             lines,
+            crash,
             busy: false,
             instances: HashSet::new(),
             destroyed: Vec::new(),
@@ -180,7 +210,7 @@ impl Worker {
     /// The next reply, as its JSON text and parsed.
     fn reply(&mut self, timeout: Duration) -> Result<(String, Reply), Gone> {
         let start = Instant::now();
-        let mut exited: Option<(String, Instant)> = None;
+        let mut exited: Option<Instant> = None;
         loop {
             match self.lines.recv_timeout(Duration::from_millis(50)) {
                 Ok(Line::Reply(json)) => {
@@ -194,7 +224,7 @@ impl Worker {
                     let deadline = Instant::now() + Duration::from_secs(2);
                     while Instant::now() < deadline {
                         if let Ok(Some(st)) = self.child.try_wait() {
-                            return Err(Gone::Exited(describe_exit(st)));
+                            return Err(Gone::Exited(self.exit_note(st)));
                         }
                         std::thread::sleep(Duration::from_millis(20));
                     }
@@ -203,19 +233,38 @@ impl Worker {
                 Err(RecvTimeoutError::Timeout) => {}
             }
             if exited.is_none()
-                && let Ok(Some(st)) = self.child.try_wait()
+                && let Ok(Some(_)) = self.child.try_wait()
             {
-                exited = Some((describe_exit(st), Instant::now()));
+                exited = Some(Instant::now());
             }
             // after an exit, a moment for the last of its output
-            if let Some((how, at)) = &exited
+            if let Some(at) = exited
                 && at.elapsed() > Duration::from_millis(500)
+                && let Ok(Some(st)) = self.child.try_wait()
             {
-                return Err(Gone::Exited(how.clone()));
+                return Err(Gone::Exited(self.exit_note(st)));
             }
             if start.elapsed() > timeout {
                 return Err(Gone::Hung(timeout));
             }
+        }
+    }
+
+    /// How it ended, with where it crashed when it said so.
+    fn exit_note(&self, st: std::process::ExitStatus) -> String {
+        let how = describe_exit(st);
+        // the report may still be on its way through the pipe
+        let deadline = Instant::now() + Duration::from_millis(500);
+        loop {
+            if let Some(at) = self.crash.lock().ok().and_then(|c| c.clone()) {
+                // "0xC0000005 in Nano.ofx+0x1234 reading 0x0": the code is said already
+                let at = at.split_once(" in ").map_or(at.as_str(), |(_, rest)| rest).to_string();
+                return format!("{how} in {at}");
+            }
+            if Instant::now() > deadline || st.success() {
+                return how;
+            }
+            std::thread::sleep(Duration::from_millis(20));
         }
     }
 

@@ -34,6 +34,8 @@ pub struct EffectDef {
     pub info: PluginInfo,
     pub context: Context,
     pub described: Described,
+    /// The input clip that is the layer itself ([`Context::main_clip`]).
+    pub main: Option<String>,
 }
 
 pub struct OfxEffect {
@@ -64,6 +66,10 @@ struct Bridge {
 
 thread_local! {
     static BRIDGE: RefCell<Bridge> = RefCell::new(Bridge::default());
+    /// The errors a plug-in posted when an instance last failed, by EffectCraft's instance key:
+    /// plug-ins often post them once, so later failures quote them again (EffectCraft shows the
+    /// last render's error).
+    static LAST_NOTES: RefCell<HashMap<u64, String>> = RefCell::new(HashMap::new());
 }
 
 /// Runs `f` on the bridge; an error when it is busy (a render nested in one of this helper's).
@@ -85,6 +91,7 @@ pub fn set_gpu(spec: Option<String>) {
 
 /// Frees what instance `key` holds (EffectCraft's `destroy`).
 pub fn destroy(key: u64) {
+    LAST_NOTES.with(|l| l.borrow_mut().remove(&key));
     let _ = with_bridge(|b| {
         if let (Some(i), Some(h)) = (b.instances.remove(&key), b.host.as_mut()) {
             let _ = h.destroy_instance(i.ofx);
@@ -179,7 +186,7 @@ struct Ask<'a> {
 impl Frontend for Ask<'_> {
     fn frame(&mut self, clip: &str, time: f64) -> Option<Frame> {
         let t = time / self.fps;
-        let img = if Some(clip) == self.def.context.main_clip() { self.host.input_at(t)? } else { self.host.layer_input(self.layers.get(clip)?, t)? };
+        let img = if Some(clip) == self.def.main.as_deref() { self.host.input_at(t)? } else { self.host.layer_input(self.layers.get(clip)?, t)? };
         let to = self.encodings.get(clip).copied().unwrap_or(self.working);
         let (bounds, pixels) = image_bytes(&img, &self.geo, self.working, to)?;
         Some(Frame::Pixels { bounds, pixels })
@@ -222,8 +229,8 @@ fn sane_fps(f: f64) -> f64 {
 }
 
 impl OfxEffect {
-    fn main_clip(&self) -> Option<&'static str> {
-        self.def.context.main_clip()
+    fn main_clip(&self) -> Option<&str> {
+        self.def.main.as_deref()
     }
 
     fn render(&self, frame: &mut PluginFrame, p: &PluginParams, time: f64, host: &dyn PluginHost) -> Result<(), String> {
@@ -394,12 +401,23 @@ impl OfxEffect {
         let done = rendered.map_err(|e| {
             let mut e = format!("{}: {e}", def.described.manifest.name);
             let notes: Vec<&str> = messages.iter().chain(persistent.iter()).filter(|m| m.kind == MessageKind::Error).map(|m| m.text.as_str()).collect();
-            if !notes.is_empty() {
+            let notes = LAST_NOTES.with(|l| {
+                let mut l = l.borrow_mut();
+                if notes.is_empty() {
+                    l.get(&key).cloned()
+                } else {
+                    let n = notes.join("; ");
+                    l.insert(key, n.clone());
+                    Some(n)
+                }
+            });
+            if let Some(n) = notes {
                 e.push_str(": ");
-                e.push_str(&notes.join("; "));
+                e.push_str(&n);
             }
             e
         })?;
+        LAST_NOTES.with(|l| l.borrow_mut().remove(&key));
         let (done, core) = done;
         pixels::from_ofx(&done.pixels, geo.width, geo.height, frame.pixels);
         if style.is_some() {

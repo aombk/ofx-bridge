@@ -277,7 +277,9 @@ pub mod suite {
             let Some(name) = (unsafe { c_str(name) }) else {
                 return kOfxStatErrUnknown;
             };
-            f(set, name)
+            let status = f(set, name);
+            log::trace!("property {name}: {status}");
+            status
         })
     }
 

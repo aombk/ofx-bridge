@@ -327,7 +327,8 @@ fn a_crashing_plugin_fails_its_own_render_only_and_its_worker_starts_again() {
     let e = r.run().expect_err("the plug-in crashes");
     assert!(e.contains("Worker Test") && e.contains("worker process") && e.contains("starts again"), "{e}");
     if cfg!(windows) {
-        assert!(e.contains("access violation"), "{e}");
+        // where: the plug-in's own code, writing through its null pointer
+        assert!(e.contains("access violation") && e.contains("in EcWorkerTest.ofx+0x") && e.contains("writing 0x0"), "{e}");
     }
     // another binary's effect renders meanwhile, in the same helper
     let (_, _, px) = Render::new("ofx.uk.co.thefoundry.OfxInvertExample", &at).run().expect("render");
