@@ -201,11 +201,13 @@ dependencies = [
 name = "effectcraft-helper-ofx"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "effectcraft-effects",
  "effectcraft-helper-host",
  "log",
  "ofx-core",
  "ofx-protocol",
+ "serde",
  "serde_json",
 ]
 

@@ -6,13 +6,13 @@ use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
 use std::sync::Mutex;
 
+use libloading::Library;
 use ofx_protocol::{
     ClipInfo, ColourRequest, ColourStyle, Drawing, GlView, GpuApi, GpuStatus, ImageDesc, ImageMemory, InstanceColour, InteractInfo, KeyOp, MAX_CHOICE_OPTIONS,
     MAX_CURVES, MAX_INTERACT_SIDE, MAX_KEYS_PER_REQUEST, MAX_LABEL_TEXT, MAX_OTHER_FRAMES, MAX_PARAM_STATES, OverlayEvent, OverlayKind, OverlayPixels,
     OverlayRequest, ParamInfo, ParamInteractRequest, ParamKind, ParamState, ParamValue, PluginColour, PluginInfo, ProjectInfo, RegionRequest, RenderColour,
     RenderRequest, SkippedPlugin, Support, clean_key_times, sane_colourspace, sane_pixel_aspect, sanitise_colourspaces, sanitise_curves, sanitise_preferred,
 };
-use libloading::Library;
 
 use crate::animation;
 use crate::cuda::Cuda;
@@ -247,8 +247,19 @@ impl Default for Host {
 }
 
 impl Host {
+    /// A host opening the GPU APIs `OFX_GPU` (or `FILMCRAFT_OFX_GPU`) names; all when unset.
     pub fn new() -> Host {
-        let (want_cuda, want_opencl, want_gl, import) = wanted_gpu_apis();
+        Host::with_gpu(wanted_gpu_apis())
+    }
+
+    /// A host opening the GPU APIs `spec` names (`cuda`, `opencl`, `opengl`, comma-separated, or
+    /// `cpu` for none; `noimport` added keeps frames in host memory), as the environment
+    /// variable [`Host::new`] reads does.
+    pub fn with_gpu_spec(spec: &str) -> Host {
+        Host::with_gpu(parse_gpu_apis(spec))
+    }
+
+    fn with_gpu((want_cuda, want_opencl, want_gl, import): (bool, bool, bool, bool)) -> Host {
         let cuda = if want_cuda {
             match Cuda::open() {
                 Ok(c) => {

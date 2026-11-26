@@ -18,8 +18,8 @@ use std::collections::HashMap;
 use std::ffi::{c_char, c_void};
 use std::sync::{Mutex, PoisonError};
 
-use ofx_protocol::GpuHandleKind;
 use libloading::Library;
+use ofx_protocol::GpuHandleKind;
 
 type ClInt = i32;
 type ClUint = u32;

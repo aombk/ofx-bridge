@@ -1,1 +1,181 @@
-fn main() {}
+//! `effectcraft-helper-ofx`: OpenFX plug-ins in EffectCraft, through EffectCraft's external
+//! effect helper protocol (version 1), on the shared OFX core ([`ofx_core`]).
+//!
+//! EffectCraft starts it with `--effectcraft-helper` and talks to it over stdin / stdout
+//! ([`effectcraft_helper_host::serve`]); plug-ins run in this process, never in EffectCraft's.
+//! Other uses, for people:
+//!
+//! - `effectcraft-helper-ofx --list` prints the effects it finds;
+//! - `effectcraft-helper-ofx --describe <binary>` prints one binary's description as JSON (the
+//!   helper describes each new binary this way, in a copy of itself).
+
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable))]
+
+mod catalog;
+mod colour;
+mod effect;
+mod params;
+mod pixels;
+
+use std::collections::{BTreeMap, HashSet};
+use std::path::Path;
+use std::sync::Arc;
+
+use effectcraft_effects::plugin::EffectPlugin;
+use effectcraft_helper_host::protocol::HELPER_ARG;
+use effectcraft_helper_host::serve::{Provider, serve_io};
+
+use crate::catalog::{Catalog, Description};
+use crate::effect::{EffectDef, OfxEffect};
+use crate::params::Context;
+
+struct StderrLog;
+
+impl log::Log for StderrLog {
+    fn enabled(&self, m: &log::Metadata<'_>) -> bool {
+        m.level() <= log::max_level()
+    }
+    fn log(&self, r: &log::Record<'_>) {
+        eprintln!("[ofx-helper {}] {}", r.level(), r.args());
+    }
+    fn flush(&self) {}
+}
+
+/// Who the host says it is to plug-ins. `EFFECTCRAFT_OFX_HOST_NAME` lets a user try a plug-in
+/// that only runs in hosts it knows under another host's name.
+fn identity() -> ofx_core::Identity {
+    let name = std::env::var("EFFECTCRAFT_OFX_HOST_NAME").unwrap_or_else(|_| "org.effectcraft.EffectCraft".into());
+    ofx_core::Identity { name, label: "EffectCraft".into(), version: env!("CARGO_PKG_VERSION").into() }
+}
+
+/// The effects of the binaries described, and errors worth reporting.
+struct OfxProvider {
+    catalog: Catalog,
+    /// By effect id.
+    effects: BTreeMap<String, Arc<EffectDef>>,
+}
+
+impl OfxProvider {
+    fn new() -> OfxProvider {
+        OfxProvider { catalog: Catalog::new(), effects: BTreeMap::new() }
+    }
+
+    /// Effects for `binaries`. With `fresh`, effects known already are not returned again
+    /// (`load` answers with the new ones only).
+    fn add(&mut self, binaries: Vec<(String, Description)>, fresh: bool) -> (Vec<Arc<dyn EffectPlugin>>, Vec<String>) {
+        let (mut list, mut errors): (Vec<Arc<dyn EffectPlugin>>, Vec<String>) = (Vec::new(), Vec::new());
+        for (binary, d) in binaries {
+            if let Some(e) = &d.error {
+                errors.push(format!("{binary}: {e}"));
+            }
+            let effect_ids: HashSet<&str> =
+                d.plugins.iter().filter(|p| matches!(Context::of(p), Some(Context::Effect | Context::Generator))).map(|p| p.identifier.as_str()).collect();
+            for info in &d.plugins {
+                let Some(context) = Context::of(info) else {
+                    errors.push(format!("{}: the {} context isn't hosted", info.identifier, info.context));
+                    continue;
+                };
+                let id = params::effect_id(info, context, effect_ids.contains(info.identifier.as_str()));
+                if let Some(known) = self.effects.get(&id) {
+                    if known.binary != binary {
+                        errors.push(format!("{binary}: {id} is offered by {} already", known.binary));
+                    } else if !fresh {
+                        list.push(Arc::new(OfxEffect { def: known.clone() }));
+                    }
+                    continue;
+                }
+                let described = params::manifest(info, context, id.clone());
+                if let Err(e) = described.manifest.validate() {
+                    errors.push(e);
+                    continue;
+                }
+                if !described.hidden.is_empty() {
+                    log::debug!("{id}: not shown: {}", described.hidden.join(", "));
+                }
+                let def = Arc::new(EffectDef { binary: binary.clone(), info: info.clone(), context, described });
+                self.effects.insert(id, def.clone());
+                list.push(Arc::new(OfxEffect { def }));
+            }
+        }
+        (list, errors)
+    }
+}
+
+impl Provider for OfxProvider {
+    fn name(&self) -> String {
+        "OpenFX".into()
+    }
+    fn version(&self) -> String {
+        env!("CARGO_PKG_VERSION").into()
+    }
+    fn loads(&self) -> Vec<String> {
+        vec!["ofx".into(), "bundle".into()]
+    }
+    fn effects(&mut self) -> (Vec<Arc<dyn EffectPlugin>>, Vec<String>) {
+        // every describe looks for new or changed binaries again
+        let binaries = self.catalog.scan();
+        self.add(binaries, false)
+    }
+    fn load(&mut self, path: &str) -> Result<(Vec<Arc<dyn EffectPlugin>>, Vec<String>), String> {
+        // the file or folder handed over, and whatever else appeared in the folders meanwhile
+        let mut binaries = self.catalog.add(Path::new(path))?;
+        binaries.extend(self.catalog.scan());
+        Ok(self.add(binaries, true))
+    }
+    fn destroy(&mut self, instance: u64) {
+        effect::destroy(instance);
+    }
+}
+
+fn list() -> i32 {
+    let (effects, errors) = OfxProvider::new().effects();
+    for e in &effects {
+        let m = e.manifest();
+        println!("{}\t{}\t{}\t{} parameters\t{}", m.id, m.name, m.category, m.params.len(), e.source());
+    }
+    for e in &errors {
+        eprintln!("{e}");
+    }
+    0
+}
+
+fn helper() -> i32 {
+    // Keep stdout for the protocol; whatever plug-ins print goes to stderr.
+    let (input, output) = match ofx_core::stdio::protocol_streams() {
+        Ok(s) => s,
+        Err(e) => {
+            log::error!("can't set up the protocol pipes: {e}");
+            return 2;
+        }
+    };
+    let mut provider = OfxProvider::new();
+    effect::set_gpu(provider.catalog.gpu());
+    let r = serve_io(&mut provider, input, output);
+    effect::shutdown();
+    match r {
+        Ok(()) => 0,
+        Err(e) => {
+            log::error!("{e}");
+            1
+        }
+    }
+}
+
+fn main() {
+    let _ = log::set_logger(&StderrLog);
+    log::set_max_level(if std::env::var_os("EFFECTCRAFT_OFX_DEBUG").is_some() { log::LevelFilter::Debug } else { log::LevelFilter::Info });
+    ofx_core::set_identity(identity());
+    let args: Vec<String> = std::env::args().collect();
+    let code = match (args.get(1).map(String::as_str), args.get(2)) {
+        (Some("--describe"), Some(binary)) => catalog::describe_main(binary),
+        (Some("--list"), _) => list(),
+        (Some(a), _) if a == HELPER_ARG => helper(),
+        _ => {
+            eprintln!("effectcraft-helper-ofx: an EffectCraft effect helper that hosts OpenFX plug-ins.");
+            eprintln!("Copy it into the `helpers` folder next to EffectCraft. Options: --list, --describe <binary>.");
+            2
+        }
+    };
+    // Without running plug-ins' process-exit code: some hang or crash in it.
+    ofx_core::stdio::fast_exit(code);
+}

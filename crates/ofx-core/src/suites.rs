@@ -1171,7 +1171,10 @@ fn values_at_times(param: &Param, times: &[f64]) -> Vec<Option<ParamData>> {
     let overrides = lock(&param.overrides).clone();
     let mut out = if from_host {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            animation::values_at(&param.name, times, &mut crate::frontend::ask_params).into_iter().map(|v| v.and_then(|v| data_from_value(&param.kind, &v))).collect()
+            animation::values_at(&param.name, times, &mut crate::frontend::ask_params)
+                .into_iter()
+                .map(|v| v.and_then(|v| data_from_value(&param.kind, &v)))
+                .collect()
         }))
         .unwrap_or_else(|_| none())
     } else {
