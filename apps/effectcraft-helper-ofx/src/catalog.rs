@@ -324,9 +324,7 @@ fn describe_in_child(binary: &Path) -> Description {
     let _ = child.kill();
     let _ = child.wait();
     match (line, exited) {
-        (Some(line), _) if !line.is_empty() => {
-            serde_json::from_slice::<Description>(&line).unwrap_or_else(|e| failed(format!("bad description: {e}")))
-        }
+        (Some(line), _) if !line.is_empty() => serde_json::from_slice::<Description>(&line).unwrap_or_else(|e| failed(format!("bad description: {e}"))),
         (_, Some((status, _))) => failed(format!("the plug-in stopped the describing helper ({status})")),
         _ => failed(format!("describing took longer than {} s", DESCRIBE_TIMEOUT.as_secs())),
     }

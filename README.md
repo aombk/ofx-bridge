@@ -231,7 +231,7 @@ MIT OR Apache-2.0 (`LICENSE-MIT`, `LICENSE-APACHE`), as FilmCraft's code it come
 - The CUDA driver API and WGL entry points are declared from their public signatures; drivers are
   loaded at run time and no NVIDIA or Microsoft code or header is included.
 - **EffectCraft**'s `effectcraft-helper-host` and `effectcraft-effects` crates (MIT OR
-  Apache-2.0) are git dependencies, pinned to the revision tested (`ff41f29c`).
+  Apache-2.0) are git dependencies, pinned to the revision tested (`225ab2f0`).
 - No plug-in is bundled. Nothing is copied from the unofficial
   [ec-extension-ofx](https://github.com/glumbis/ec-extension-ofx) (read for its lessons only:
   describing binaries apart, remembering load paths).

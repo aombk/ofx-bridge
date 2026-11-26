@@ -20,8 +20,8 @@ log = "0.4"
 libloading = "0.8"
 # EffectCraft's external effect helper protocol (the `serve` side) and its plug-in API 2 types,
 # pinned to the revision the bridge was tested with.
-effectcraft-helper-host = { git = "https://github.com/storytold/effectcraft", rev = "ff41f29c6a6e60e7c09ba4298527b9c540c62c87" }
-effectcraft-effects = { git = "https://github.com/storytold/effectcraft", rev = "ff41f29c6a6e60e7c09ba4298527b9c540c62c87" }
+effectcraft-helper-host = { git = "https://github.com/storytold/effectcraft", rev = "225ab2f07234123e09f007fbb34ddb56acd219e4" }
+effectcraft-effects = { git = "https://github.com/storytold/effectcraft", rev = "225ab2f07234123e09f007fbb34ddb56acd219e4" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
