@@ -7,8 +7,8 @@
 //! described once in a throw-away copy of this program (`--describe`), so a plug-in that crashes
 //! or hangs while it loads costs nothing but its own effects; the description is kept, by the
 //! binary's size and modification time, in `ofx-descriptions.json` in the helper's state folder
-//! (`EFFECTCRAFT_HELPER_STATE_DIR`). The helper loads a binary itself only when one of its
-//! effects first renders.
+//! (`EFFECTCRAFT_HELPER_STATE_DIR`). The helper never loads a binary itself: a worker process
+//! of its own loads it when one of its effects first renders ([`crate::router`]).
 
 use std::collections::BTreeMap;
 use std::io::BufRead;
@@ -217,6 +217,12 @@ impl Catalog {
         let out = binaries.iter().map(|b| (b.to_string_lossy().into_owned(), self.describe(b))).collect();
         self.save();
         Ok(out)
+    }
+
+    /// One binary with its description (a worker's: from the cache the helper wrote, else
+    /// described now; nothing is saved, the helper owns the cache).
+    pub fn one(&mut self, binary: &Path) -> (String, Description) {
+        (binary.to_string_lossy().into_owned(), self.describe(binary))
     }
 
     /// `binary`'s description, from the cache when the binary is unchanged.

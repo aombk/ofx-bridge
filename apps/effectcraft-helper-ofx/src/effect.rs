@@ -1,12 +1,12 @@
 //! OFX plug-ins as EffectCraft effects: instances, padding and renders.
 //!
-//! The helper serves one request at a time on one thread, so the OFX host lives in a
-//! thread-local [`Bridge`]. A render runs in three steps, so that EffectCraft can render other
-//! effects of this helper while it answers the helper's questions (it does, when the layer it is
-//! asked for has one): the instance and the frames the plug-in will read are worked out, then
+//! This runs in a worker process (one per OFX binary, see [`crate::router`]), which serves one
+//! request at a time on one thread, so the OFX host lives in a thread-local [`Bridge`]. A render
+//! runs in three steps: the instance and the frames the plug-in will read are worked out, then
 //! those frames are asked for with the host free, then the plug-in renders. A frame the plug-in
-//! asks for beyond them is asked for during the render; if answering it needs another effect of
-//! this helper, that nested render fails and EffectCraft gives what it can.
+//! asks for beyond them is asked for during the render. Either way, when EffectCraft needs an
+//! effect of this helper to answer (a layer below with an OpenFX effect), the router passes that
+//! nested render to another worker, never back into this busy one.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
@@ -69,9 +69,8 @@ thread_local! {
 /// Runs `f` on the bridge; an error when it is busy (a render nested in one of this helper's).
 fn with_bridge<R>(f: impl FnOnce(&mut Bridge) -> Result<R, String>) -> Result<R, String> {
     BRIDGE.with(|b| {
-        let mut b = b
-            .try_borrow_mut()
-            .map_err(|_| "the OpenFX helper is busy with another of its effects on this layer (nested OpenFX renders aren't supported)".to_string())?;
+        let mut b =
+            b.try_borrow_mut().map_err(|_| "this OpenFX worker is busy with another render (the helper sends nested renders to other workers)".to_string())?;
         f(&mut b)
     })
 }

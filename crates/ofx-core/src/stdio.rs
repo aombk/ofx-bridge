@@ -76,3 +76,50 @@ pub fn fast_exit(code: i32) -> ! {
     #[allow(unreachable_code)]
     std::process::exit(code)
 }
+
+/// Ties the processes this one starts (and theirs) to its life: when it ends, however it ends,
+/// they end too. On Windows this process joins a new job object that kills its members when its
+/// last handle closes (processes that ask to break away may); elsewhere children call
+/// [`die_with_parent`] themselves.
+#[cfg(windows)]
+pub fn contain_children() -> Result<(), String> {
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JobObjectExtendedLimitInformation, SetInformationJobObject,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: Win32 calls with a job handle created here and a zero-initialised plain-data limit
+    // structure of the size passed. The job handle is never closed: it lives as long as this
+    // process, which is what ends the job.
+    unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if job.is_null() {
+            return Err(format!("CreateJobObject: {}", std::io::Error::last_os_error()));
+        }
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+        let size = u32::try_from(std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>()).unwrap_or(0);
+        if SetInformationJobObject(job, JobObjectExtendedLimitInformation, (&raw const info).cast(), size) == 0 {
+            return Err(format!("SetInformationJobObject: {}", std::io::Error::last_os_error()));
+        }
+        if AssignProcessToJobObject(job, GetCurrentProcess()) == 0 {
+            return Err(format!("AssignProcessToJobObject: {}", std::io::Error::last_os_error()));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn contain_children() -> Result<(), String> {
+    Ok(())
+}
+
+/// Ends this process when the process that started it ends (Linux; elsewhere a child notices
+/// its closed stdin instead, unless a plug-in hangs it).
+pub fn die_with_parent() {
+    #[cfg(target_os = "linux")]
+    // SAFETY: `prctl(PR_SET_PDEATHSIG, SIGKILL)` takes plain integers.
+    unsafe {
+        libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+    }
+}

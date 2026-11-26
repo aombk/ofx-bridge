@@ -309,6 +309,41 @@ fn gpu_and_cpu_renders_agree_and_cost_little_at_1080p() {
     assert!(near(last[0], [0.4, 0.8, 1.2, 2.0]) || near(last[0], [0.4, 0.8, 1.2, 1.0]), "{:?}", last[0]);
 }
 
+// ------------------------------------------------------- workers: crashes and nested renders
+
+/// This repository's test plug-in (`tools/build-test-plugin.ps1`): Source × `gain`; `crash`
+/// crashes its process; `fetch` reads Source that many frames away, asked for mid-render.
+const WORKER_TEST: &str = "ofx.org.ofxbridge.test.WorkerTest";
+
+#[test]
+fn a_crashing_plugin_fails_its_own_render_only_and_its_worker_starts_again() {
+    let at = |_: f64| grey(0.25);
+    let mut r = Render::new(WORKER_TEST, &at);
+    r.w = 9;
+    r.set = &[("gain", &[2.0])];
+    let (_, _, px) = r.run().expect("render");
+    assert!(near(px[0], grey(0.5)), "{:?}", px[0]);
+    r.set = &[("crash", &[1.0])];
+    let e = r.run().expect_err("the plug-in crashes");
+    assert!(e.contains("Worker Test") && e.contains("worker process") && e.contains("starts again"), "{e}");
+    if cfg!(windows) {
+        assert!(e.contains("access violation"), "{e}");
+    }
+    // another binary's effect renders meanwhile, in the same helper
+    let (_, _, px) = Render::new("ofx.uk.co.thefoundry.OfxInvertExample", &at).run().expect("render");
+    assert!(px.iter().all(|p| p.iter().zip([0.75, 0.75, 0.75, 0.0]).all(|(a, b)| (a - b).abs() < 1.5 / 255.0)), "{:?}", px[0]);
+    // and the plug-in itself again, in a new worker
+    r.set = &[("gain", &[3.0])];
+    let (_, _, px) = r.run().expect("render after the crash");
+    assert!(near(px[0], grey(0.75)), "{:?}", px[0]);
+    // EffectCraft saw no helper stop: no error, no start but the first (`restarts` counts the
+    // starts of the last minute), nothing charged to the effect
+    let list = effectcraft_helper_host::list();
+    let helper = &list["helpers"][0];
+    assert!(helper["error"].is_null() && helper["restarts"].as_u64().is_some_and(|n| n <= 1), "{list}");
+    assert!(!effectcraft_helper_host::blocklist::is_blocked(WORKER_TEST));
+}
+
 // ------------------------------------------------------------------ the protocol, line by line
 
 /// The helper over raw pipes: requests are JSON lines, replies `@ec-helper ` lines. Its stderr
@@ -321,11 +356,16 @@ struct Raw {
 
 impl Raw {
     fn start(name: &str, gpu: Option<&str>) -> Raw {
+        Raw::start_with(name, gpu, &[])
+    }
+
+    fn start_with(name: &str, gpu: Option<&str>, env: &[(&str, &str)]) -> Raw {
         let state = state_dir(name, gpu);
         let mut child = Command::new(HELPER)
             .arg("--effectcraft-helper")
             .env("EFFECTCRAFT_HELPER_STATE_DIR", &state)
             .env("EFFECTCRAFT_OFX_DEBUG", "1")
+            .envs(env.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -490,4 +530,45 @@ fn protocol_gpu_and_cpu_renders_agree_and_what_a_1080p_frame_costs() {
     assert!(cpu_raw.log_has("renders on the CPU").is_some());
     assert!(near(gpu, cpu), "{gpu:?} vs {cpu:?}");
     assert!(near(gpu, [0.4, 0.8, 1.2, 2.0]) || near(gpu, [0.4, 0.8, 1.2, 1.0]), "{gpu:?}");
+}
+
+#[test]
+fn protocol_a_hung_plugin_is_stopped_before_effectcraft_gives_up_on_the_helper() {
+    let (w, h) = (4u32, 2u32);
+    let frames = std::env::temp_dir().join(format!("ofx-bridge-frames-hang-{}", std::process::id()));
+    let px: Vec<[f32; 4]> = vec![[0.5, 0.5, 0.5, 1.0]; (w * h) as usize];
+    std::fs::write(&frames, bytemuck::cast_slice::<[f32; 4], u8>(&px)).expect("frames file");
+    // EffectCraft would stop the whole helper after 4 s; the router stops the worker before
+    let mut raw = Raw::start_with("hang", Some("cpu"), &[("EFFECTCRAFT_HELPER_TIMEOUT", "4")]);
+    raw.send(serde_json::json!({"op": "hello", "version": 1, "frames": frames.clone()}));
+    assert_eq!(raw.reply()["op"], "hello");
+    raw.send(serde_json::json!({"op": "describe"}));
+    let d = raw.reply();
+    let manifest = |id: &str| d["effects"].as_array().and_then(|e| e.iter().find(|e| e["manifest"]["id"] == id)).expect("effect")["manifest"].clone();
+    let frame = serde_json::json!({"offset": 0, "width": w, "height": h, "origin": [0, 0], "scale": 1});
+    let render = |m: &serde_json::Value, set: &[(&str, f64)], instance: u64| {
+        let (flat, texts) = json_values(m, f64::from(w), f64::from(h), set);
+        serde_json::json!({"op": "render", "effect": m["id"], "instance": instance, "time": 1.0, "frame": frame, "layer_size": [w, h],
+            "flat": flat, "texts": texts, "frame_rate": 25, "frame_range": null})
+    };
+    let worker = manifest(WORKER_TEST);
+    let t = Instant::now();
+    raw.send(render(&worker, &[("hang", 1.0)], 1));
+    let r = raw.reply();
+    assert_eq!(r["op"], "error", "{r}");
+    assert!(r["message"].as_str().is_some_and(|m| m.contains("didn't answer within 3 s")), "{r}");
+    assert!(t.elapsed().as_secs_f64() < 4.0, "{:?}", t.elapsed());
+    // the helper carries on: another binary, and the plug-in itself in a new worker
+    raw.send(render(&manifest("ofx.com.OpenFXSample.GPUGain"), &[("scale", 2.0), ("scaleComponents", 0.0)], 2));
+    assert_eq!(raw.reply()["op"], "done");
+    raw.send(render(&worker, &[("gain", 2.0)], 1));
+    assert_eq!(raw.reply()["op"], "done");
+    let out = std::fs::read(&frames).expect("frames file");
+    let first: [f32; 4] = *bytemuck::from_bytes(&out[..16]);
+    // GPUGain doubled the grey, then WorkerTest doubled it again
+    assert!(near(first, [2.0, 2.0, 2.0, 2.0]) || near(first, [2.0, 2.0, 2.0, 1.0]), "{first:?}");
+    raw.send(serde_json::json!({"op": "shutdown"}));
+    let status = raw.child.wait().expect("exit");
+    assert!(status.success(), "{status}");
+    let _ = std::fs::remove_file(&frames);
 }

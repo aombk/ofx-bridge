@@ -3,18 +3,26 @@
 OpenFX (OFX) image-effect plug-ins in [EffectCraft](https://github.com/storytold/effectcraft),
 as a third-party add-on: **`effectcraft-helper-ofx`**, an *external effect helper* that speaks
 EffectCraft's helper protocol (version 1, `docs/external-helpers.md` in EffectCraft) and hosts
-OFX plug-ins in its own process. Nothing in EffectCraft changes; it is not part of EffectCraft
+OFX plug-ins outside EffectCraft, each binary in a worker process of its own. Nothing in EffectCraft changes; it is not part of EffectCraft
 and isn't supported by its maintainers or by any plug-in vendor.
 
 The OFX host itself is FilmCraft's (`apps/filmcraft-ofx-host` on FilmCraft's `ofx-hosting`
 branch), moved here as a library, **`ofx-core`**, with a thin protocol front-end per app:
 
 ```
-EffectCraft ──(pipe: JSON lines)──▶ effectcraft-helper-ofx ──▶ ofx-core ──▶ .ofx plug-ins
-     ▲                                      │                      │
-     └──(frame exchange file: f32 RGBA)─────┘                      └─▶ CUDA / OpenCL / OpenGL
+EffectCraft ──(pipe: JSON lines)──▶ effectcraft-helper-ofx ──(pipe, same protocol)──▶ worker: effectcraft-helper-ofx --ofx-worker A.ofx ──▶ ofx-core ──▶ A.ofx
+     │                               (router: describes,     ──(pipe)──▶ worker … B.ofx ──▶ ofx-core ──▶ B.ofx
+     │                                loads no plug-in)                       │                  └─▶ CUDA / OpenCL / OpenGL
+     └───────────────(frame exchange file: f32 RGBA, read and written by the workers)───────┘
 FilmCraft ──(its own protocol, shared memory, GPU memory)──▶ filmcraft-ofx-host ──▶ ofx-core
 ```
+
+The process EffectCraft starts (the **router**) finds and describes plug-ins but never loads one.
+Each OFX binary runs in a **worker**: the same program started as `--ofx-worker <binary>`,
+speaking the same protocol. The router passes each `render` / `padding` to the effect's worker
+and relays its questions (`input_at`, `layer_input`, `params_at`) and EffectCraft's answers;
+pixels don't pass through the router, the worker reads and writes the exchange file itself at
+the offsets EffectCraft names. A worker is started when one of its binary's effects first renders.
 
 ## Install
 
@@ -120,11 +128,11 @@ your project is linear.
   `ofx.net.sf.openfx.invertPlugin` in 0.9 s, and it applied and rendered at once.
 - Effect ▸ Scan for Effect Helpers does **not** pick up new plug-ins while the helper runs:
   EffectCraft doesn't start a running helper again (checked: the second scan starts nothing and
-  loads nothing). After a restart of the helper (for example after a plug-in crashed it)
+  loads nothing). After a restart of the helper (EffectCraft restarts it when the helper itself fails)
   EffectCraft re-describes it but registers nothing new from that; a Load (which lists every
   effect the folders hold) does, and the next launch does.
-- An **updated** binary is described again, but a binary already loaded into the running helper
-  stays loaded until the helper restarts (OFX binaries can't be unloaded safely); removed
+- An **updated** binary is described again, but a binary already loaded into its worker stays
+  loaded until that worker or the helper restarts (OFX binaries can't be unloaded safely); removed
   plug-ins' effects stay registered until EffectCraft restarts (EffectCraft can't unregister
   effects).
 
@@ -147,7 +155,7 @@ What EffectCraft's helper protocol can't carry, compared with FilmCraft's own in
 | GPU zero-copy (plug-in renders straight from the compositor's GPU memory) | yes (Vulkan / DX12 export, CUDA / OpenCL / OpenGL import) | **no**: pixels travel through the CPU exchange file; GPU plug-ins render from an upload (cost below). |
 | Colour | the sequence's working space, many colourspaces converted | sRGB-encoded or linear Rec. 709 only, chosen by an environment variable (the protocol doesn't carry the project's colour settings). |
 | Pixel aspect, fields | anamorphic media, progressive | square pixels, progressive. |
-| Crash isolation | one helper process per binary | one helper for all binaries: a crash stops every OFX effect until EffectCraft restarts the helper (next render); an effect that crashes it 3 times is turned off by EffectCraft. Loading (describing) is isolated per binary. |
+| Crash isolation | one helper process per binary | **the same**: one worker process per binary. A plug-in that crashes (or exits, or hangs past 90 % of `EFFECTCRAFT_HELPER_TIMEOUT`) fails that render with an `error` (⚠ on the effect, “the plug-in's worker process (X.ofx) failed: it crashed with 0xC0000005 (access violation)…”); the next render starts a new worker, and every other effect keeps rendering; EffectCraft never sees the helper stop, so it doesn't restart it or turn the effect off. A binary that crashes 3 times in a row is left alone for 30 s. What a plug-in set itself (values, see above) is lost with its worker. Describing is isolated per binary too. |
 | Nested renders | — | a frame the plug-in asks for *during* its render whose layer has another OFX effect can't be made (that inner render fails); frames it announces with `GetFramesNeeded`, and other layers, are fetched before it renders and are fine. |
 | Transitions between two clips | transition at a cut | an effect on the outgoing layer with a target layer, animated by hand. |
 | Retimers | follow the clip's speed and time remapping | speed and offset parameters (EffectCraft's time remapping of the layer applies before the effect). |
@@ -176,7 +184,7 @@ the demo comp (whole comp, 1080p).
 |---|---|
 | `crates/ofx-core` | The OFX host as a library (from FilmCraft): suites, properties, parameters, CUDA / OpenCL / OpenGL, colour management, overlays, depth conversion. `frontend::Frontend` is what an app answers during a request; `Host` is the API. |
 | `crates/ofx-protocol` | The core's data model, which is FilmCraft's helper protocol (`PluginInfo`, `RenderRequest`, …). |
-| `apps/effectcraft-helper-ofx` | EffectCraft's front-end: the helper program. `catalog.rs` (finding and describing binaries), `params.rs` (OFX parameters ⇄ plug-in API 2), `effect.rs` (instances, padding, renders), `pixels.rs`, `colour.rs`. |
+| `apps/effectcraft-helper-ofx` | EffectCraft's front-end: the helper program. `router.rs` (the process EffectCraft talks to: workers, crashes, nested renders), `catalog.rs` (finding and describing binaries), `params.rs` (OFX parameters ⇄ plug-in API 2), `effect.rs` (a worker's instances, padding, renders), `pixels.rs`, `colour.rs`. `tests/plugins/ec_worker_test.cpp`: a test plug-in that crashes, hangs or reads other frames on demand. |
 | `apps/filmcraft-ofx-host` | FilmCraft's front-end on the same core: the `filmcraft-ofx-host` program FilmCraft runs, behaving as on FilmCraft's branch. |
 
 ### Moving FilmCraft to the shared core
@@ -209,10 +217,15 @@ cargo test -- --test-threads=1          # GPU tests run one at a time
   real helper with the OpenFX SDK examples and FilmCraft's test plug-ins: CPU filter (8-bit
   conversion), parameters, padding from the region of definition, transition to a chosen layer,
   retimer from the frames around the source time, generator and its button, values at other
-  times through `params_at`, colour preferences, GPU (CUDA) against CPU; and the raw protocol
-  (hello, version check, describe, load, errors, ping, shutdown, renders through an exchange file).
+  times through `params_at`, colour preferences, GPU (CUDA) against CPU, a plug-in crashing its
+  worker while other effects keep rendering; and the raw protocol (hello, version check,
+  describe, load, errors, ping, shutdown, renders through an exchange file, a hung plug-in
+  stopped before EffectCraft's timeout).
 - The plug-ins come from FilmCraft: `cargo xtask ofx-test-plugins --out <dir>` there, then
-  `OFX_BRIDGE_TEST_PLUGINS=<dir>` (default `../test-plugins` next to this repository).
+  `OFX_BRIDGE_TEST_PLUGINS=<dir>` (default `../test-plugins` next to this repository). This
+  repository's own test plug-in (`EcWorkerTest`) goes into the same folder:
+  `toolsuild-test-plugin.ps1` (MSVC; the OpenFX SDK's `include` folder, default
+  `../third_party/openfx/include`, or `-OfxInclude`).
 
 ## License and attributions
 
