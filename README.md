@@ -26,11 +26,26 @@ the offsets EffectCraft names. A worker is started when one of its binary's effe
 
 ## Install
 
-1. Build it (Rust 1.99 or newer; on Windows the Visual Studio C++ build tools):
-   `cargo build --release` → `target/release/effectcraft-helper-ofx.exe`.
-2. Copy **`effectcraft-helper-ofx.exe`** into the **`helpers`** folder next to `effectcraft.exe`
-   (create it), or into `helpers` in EffectCraft's settings folder, or into a folder named in
-   `EFFECTCRAFT_HELPER_PATH`.
+### Into an installed EffectCraft (Windows)
+
+1. Get the package: `.\package.ps1` (PowerShell 7 or Windows PowerShell; Rust 1.99 or newer and
+   the Visual Studio C++ build tools) builds release and writes
+   `dist\effectcraft-helper-ofx-<version>-windows-x64.zip` with the program, this README, the
+   licences and `NOTICE`, and `….zip.sha256` beside it. Check a zip you were given:
+   `Get-FileHash -Algorithm SHA256 <zip>` must match the `.sha256` file (or `sha256sum -c`).
+2. Unzip it and copy **`effectcraft-helper-ofx.exe`** into **`%APPDATA%\EffectCraft\helpers`**
+   (create `helpers`): EffectCraft's settings folder, `C:\Users\<you>\AppData\Roaming\EffectCraft`.
+   No administrator rights needed. Checked with EffectCraft `225ab2f0`: Scan for Effect Helpers
+   found and ran `%APPDATA%\EffectCraft\helpers\effectcraft-helper-ofx.exe`, and the helper keeps
+   its own files in the same settings folder.
+   - Portable EffectCraft (`portable.txt` next to `effectcraft.exe`): `EffectCraftData\helpers`
+     next to `effectcraft.exe`. `EFFECTCRAFT_CONFIG_DIR` moves the settings folder, and its
+     `helpers` with it.
+   - Also searched: `helpers` next to `effectcraft.exe`, and the folders in
+     `EFFECTCRAFT_HELPER_PATH`.
+   - macOS `~/Library/Application Support/EffectCraft/helpers`, Linux
+     `$XDG_CONFIG_HOME/effectcraft/helpers` (EffectCraft's documented settings folders; not
+     packaged or checked here: build from source).
 3. Install your plug-ins' OFX versions with their installers (Windows:
    `C:\Program Files\Common Files\OFX\Plugins`; macOS `/Library/OFX/Plugins`; Linux
    `/usr/OFX/Plugins`). Other folders: `OFX_PLUGIN_PATH` / `EFFECTCRAFT_OFX_PATH`, or
@@ -38,6 +53,15 @@ the offsets EffectCraft names. A worker is started when one of its binary's effe
 4. In EffectCraft, **Effect ▸ Scan for Effect Helpers** (or start it with `EFFECTCRAFT_HELPERS=1`).
    The effects appear in Effects & Presets under **OpenFX: _vendor_**, with ids `ofx.<OFX
    identifier>`.
+
+**Update:** quit EffectCraft (a running helper keeps its program in use), replace the `.exe`,
+start EffectCraft and scan again. **Uninstall:** delete the `.exe`, and the helper's files in the
+settings folder (`ofx-descriptions.json`, `ofx-helper.json`, below).
+
+### From source
+
+`cargo build --release` → `target/release/effectcraft-helper-ofx(.exe)`; put it where step 2
+says.
 
 `effectcraft-helper-ofx --list` prints the effects it finds; `--describe <binary>` prints one
 binary's description as JSON.
@@ -197,6 +221,7 @@ the demo comp (whole comp, 1080p).
 | `crates/ofx-core` | The OFX host as a library (from FilmCraft): suites, properties, parameters, CUDA / OpenCL / OpenGL, colour management, overlays, depth conversion. `frontend::Frontend` is what an app answers during a request; `Host` is the API. |
 | `crates/ofx-protocol` | The core's data model, which is FilmCraft's helper protocol (`PluginInfo`, `RenderRequest`, …). |
 | `apps/effectcraft-helper-ofx` | EffectCraft's front-end: the helper program. `router.rs` (the process EffectCraft talks to: workers, crashes, nested renders), `catalog.rs` (finding and describing binaries), `params.rs` (OFX parameters ⇄ plug-in API 2), `effect.rs` (a worker's instances, padding, renders), `pixels.rs`, `colour.rs`. `tests/plugins/ec_worker_test.cpp`: a test plug-in that crashes, hangs or reads other frames on demand. |
+| `package.ps1`, `NOTICE`, `licenses/` | The Windows package (see Install) and the third-party notices it carries. `tools/build-test-plugin.ps1`: this repository's test plug-in. |
 | `apps/filmcraft-ofx-host` | FilmCraft's front-end on the same core: the `filmcraft-ofx-host` program FilmCraft runs, behaving as on FilmCraft's branch. |
 
 ### Moving FilmCraft to the shared core

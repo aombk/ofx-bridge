@@ -1,0 +1,30 @@
+effectcraft-helper-ofx (ofx-bridge)
+Copyright (c) 2026 ArtCraft Team and the FilmCraft contributors
+Licensed under the MIT License or the Apache License, Version 2.0, at your option
+(LICENSE-MIT, LICENSE-APACHE).
+
+An unofficial add-on: it is not part of EffectCraft and isn't supported by EffectCraft's
+maintainers or by any OpenFX plug-in vendor. No plug-in is included.
+
+This program contains or is derived from:
+
+- OpenFX 1.5 headers (https://github.com/AcademySoftwareFoundation/openfx): the C structures,
+  suite layouts and the action, property, status and key-symbol names and values, transcribed
+  by hand. Copyright (c) 2025, OpenFX and contributors to the OpenFX project.
+  BSD-3-Clause, see LICENSE-OpenFX.txt.
+
+- Khronos OpenGL API Registry (gl.xml) and OpenCL headers (CL/cl.h, CL/cl_ext.h): entry points
+  and constants. Copyright The Khronos Group Inc. Apache-2.0, see LICENSE-APACHE.
+
+- EffectCraft's effectcraft-helper-host and effectcraft-effects crates and the crates they use
+  (https://github.com/storytold/effectcraft). MIT OR Apache-2.0.
+
+- Rust crates from crates.io (serde, serde_json, log, bytemuck, windows-sys, chrono and the
+  others `cargo tree -p effectcraft-helper-ofx` lists), under MIT and/or Apache-2.0 (some also
+  offer Zlib, 0BSD or Unlicense), except: libloading (ISC, Copyright (c) 2015, Simonas
+  Kazlauskas; licenses/libloading-ISC.txt) and encoding_rs ((Apache-2.0 OR MIT) AND
+  BSD-3-Clause for its WHATWG data; licenses/encoding_rs-WHATWG-BSD-3-Clause.txt).
+
+The CUDA driver API and the Windows (WGL, Win32) entry points are declared from their public
+signatures; drivers are loaded at run time and no NVIDIA or Microsoft code or header is
+included.
