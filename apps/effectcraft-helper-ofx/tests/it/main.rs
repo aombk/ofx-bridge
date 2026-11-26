@@ -344,6 +344,110 @@ fn a_crashing_plugin_fails_its_own_render_only_and_its_worker_starts_again() {
     assert!(!effectcraft_helper_host::blocklist::is_blocked(WORKER_TEST));
 }
 
+/// EffectCraft's side of a render whose input at other times needs effects of this helper:
+/// at `level` 0 the layer is a flat grey of `at(t)`; above, each frame asked for is the layer
+/// rendered through `inner` (whose own frames come from the level below), as when a layer
+/// lower in the comp has an OpenFX effect too.
+struct Nest<'a> {
+    level: u32,
+    time: f64,
+    inner: &'a str,
+    inner_set: &'a [(&'a str, &'a [f64])],
+    at: &'a dyn Fn(f64) -> f32,
+}
+
+const NEST_W: u32 = 4;
+const NEST_H: u32 = 3;
+
+impl PluginHost for Nest<'_> {
+    fn input_at(&self, t: f64) -> Option<PluginImage> {
+        let mut pixels = vec![grey((self.at)(t)); (NEST_W * NEST_H) as usize];
+        if self.level > 0 {
+            let p = effect(self.inner);
+            let (flat, texts) = values(p.as_ref(), f64::from(NEST_W), f64::from(NEST_H), self.inner_set, &[]);
+            let host = Nest { level: self.level - 1, time: t, ..*self };
+            let mut f = PluginFrame {
+                width: NEST_W,
+                height: NEST_H,
+                pixels: &mut pixels,
+                scale: 1.0,
+                origin: [0.0; 2],
+                layer_size: [f64::from(NEST_W), f64::from(NEST_H)],
+            };
+            p.render_v2(&mut f, &PluginParams { manifest: p.manifest(), flat: &flat, texts: &texts }, t, &host).ok()?;
+        }
+        Some(PluginImage { width: NEST_W, height: NEST_H, pixels, origin: [0.0; 2], scale: 1.0 })
+    }
+    fn layer_input(&self, _: &str, _: f64) -> Option<PluginImage> {
+        None
+    }
+    fn params_at(&self, _: f64) -> Option<(Vec<f64>, Vec<String>)> {
+        None
+    }
+    fn frame_rate(&self) -> f64 {
+        25.0
+    }
+    fn time(&self) -> f64 {
+        self.time
+    }
+    fn instance_key(&self) -> u64 {
+        // an instance per level and inner effect
+        1_000_000 + u64::from(self.level) * 1000 + self.inner.len() as u64
+    }
+}
+
+/// Renders WorkerTest (`fetch` −1: the frame before, asked for mid-render) at frame 25 with
+/// `nest` levels of `inner` below it; the first pixel.
+fn nested(levels: u32, inner: &str, inner_set: &[(&str, &[f64])]) -> Result<[f32; 4], String> {
+    let at = |t: f64| (t * 25.0 / 100.0) as f32;
+    let p = effect(WORKER_TEST);
+    let (flat, texts) = values(p.as_ref(), f64::from(NEST_W), f64::from(NEST_H), &[("fetch", &[-1.0])], &[]);
+    let host = Nest { level: levels, time: 1.0, inner, inner_set, at: &at };
+    let mut pixels = vec![grey(at(1.0)); (NEST_W * NEST_H) as usize];
+    let mut f =
+        PluginFrame { width: NEST_W, height: NEST_H, pixels: &mut pixels, scale: 1.0, origin: [0.0; 2], layer_size: [f64::from(NEST_W), f64::from(NEST_H)] };
+    // the outermost render's own instance
+    struct Outer<'a>(&'a Nest<'a>);
+    impl PluginHost for Outer<'_> {
+        fn input_at(&self, t: f64) -> Option<PluginImage> {
+            self.0.input_at(t)
+        }
+        fn layer_input(&self, _: &str, _: f64) -> Option<PluginImage> {
+            None
+        }
+        fn params_at(&self, _: f64) -> Option<(Vec<f64>, Vec<String>)> {
+            None
+        }
+        fn frame_rate(&self) -> f64 {
+            25.0
+        }
+        fn time(&self) -> f64 {
+            1.0
+        }
+        fn instance_key(&self) -> u64 {
+            999_999
+        }
+    }
+    p.render_v2(&mut f, &PluginParams { manifest: p.manifest(), flat: &flat, texts: &texts }, 1.0, &Outer(&host))?;
+    Ok(pixels[0])
+}
+
+#[test]
+fn a_frame_asked_for_mid_render_may_need_another_openfx_effect() {
+    // the layer at frame n is grey n / 100; WorkerTest reads frame 24 during its render
+    let plain = nested(0, WORKER_TEST, &[]).expect("render");
+    assert!(near(plain, grey(0.24)), "{plain:?}");
+    // frame 24 needs the same plug-in (gain 2) on a layer below: a second worker serves it
+    let same = nested(1, WORKER_TEST, &[("gain", &[2.0])]).expect("nested render, same binary");
+    assert!(near(same, grey(0.48)), "{same:?}");
+    // … or another binary's (GPUGain × 2)
+    let other = nested(1, "ofx.com.OpenFXSample.GPUGain", &[("scale", &[2.0]), ("scaleComponents", &[0.0])]).expect("nested render, another binary");
+    assert!(near(other, [0.48, 0.48, 0.48, 2.0]) || near(other, grey(0.48)), "{other:?}");
+    // three deep, each level the frame before the one above it: frame 21 × 2 × 2 × 2
+    let deep = nested(3, WORKER_TEST, &[("gain", &[2.0]), ("fetch", &[-1.0])]).expect("nested three deep");
+    assert!(near(deep, grey(0.21 * 8.0)), "{deep:?}");
+}
+
 // ------------------------------------------------------------------ the protocol, line by line
 
 /// The helper over raw pipes: requests are JSON lines, replies `@ec-helper ` lines. Its stderr

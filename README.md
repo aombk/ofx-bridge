@@ -68,7 +68,7 @@ The helper keeps its files in the folder EffectCraft gives it (`EFFECTCRAFT_HELP
 | Generator context | An effect that replaces the layer's pixels (put it on a solid). |
 | Transition context | An effect with a **Transition To** layer parameter and the plug-in's own `Transition` (0–1) to animate: from this layer to that one (transparent when none is chosen), like EffectCraft's own transition effects. Id `ofx.<id>.transition` when the plug-in is also an effect. |
 | Retimer context | An effect with **Speed (%)** and **Offset (frames)**: the plug-in makes the layer's frame at `time × speed + offset` (its `SourceTime`) from the frames around it. Id `ofx.<id>.retimer` when the plug-in is also an effect. |
-| Temporal clip access | The frames a plug-in says it needs (`GetFramesNeeded`, up to 16 nearest) come through `input_at` before it renders; others it asks for while rendering are fetched on demand. |
+| Temporal clip access | The frames a plug-in says it needs (`GetFramesNeeded`, up to 16 nearest) come through `input_at` before it renders; others it asks for while rendering are fetched on demand, also when making them needs other OpenFX effects (nested renders, below). |
 | Values at other times (`getValueAtTime`, derivatives, integrals) | EffectCraft's own keyframes and expressions, through `params_at`. |
 | Region of definition beyond the layer (glows, shadows) | `padding`: the frame grows by what the plug-in draws past the layer, up to half the layer per side (4096 px at most). |
 | Parameters | double / integer → slider (integer: whole numbers; 2D / 3D: one slider per component), angle → angle, boolean → checkbox, choice → popup, 2D position (`XY` types) → point, 3D position (`XYZ`) → point3, RGB / RGBA → colour, string → text, custom → hidden text, secret → hidden (its value as JSON). Group paths are set (`group`). Keyframes, expressions and Effect Controls work as for any effect. |
@@ -156,7 +156,7 @@ What EffectCraft's helper protocol can't carry, compared with FilmCraft's own in
 | Colour | the sequence's working space, many colourspaces converted | sRGB-encoded or linear Rec. 709 only, chosen by an environment variable (the protocol doesn't carry the project's colour settings). |
 | Pixel aspect, fields | anamorphic media, progressive | square pixels, progressive. |
 | Crash isolation | one helper process per binary | **the same**: one worker process per binary. A plug-in that crashes (or exits, or hangs past 90 % of `EFFECTCRAFT_HELPER_TIMEOUT`) fails that render with an `error` (⚠ on the effect, “the plug-in's worker process (X.ofx) failed: it crashed with 0xC0000005 (access violation)…”); the next render starts a new worker, and every other effect keeps rendering; EffectCraft never sees the helper stop, so it doesn't restart it or turn the effect off. A binary that crashes 3 times in a row is left alone for 30 s. What a plug-in set itself (values, see above) is lost with its worker. Describing is isolated per binary too. |
-| Nested renders | — | a frame the plug-in asks for *during* its render whose layer has another OFX effect can't be made (that inner render fails); frames it announces with `GetFramesNeeded`, and other layers, are fetched before it renders and are fine. |
+| Nested renders | — | **work**: a frame a plug-in asks for during its render whose layer has another OpenFX effect (same plug-in or not) is rendered by another worker while the first waits (the protocol's nested `render`, up to 16 deep; a binary gets a second worker for that, which ends after 5 idle minutes). |
 | Transitions between two clips | transition at a cut | an effect on the outgoing layer with a target layer, animated by hand. |
 | Retimers | follow the clip's speed and time remapping | speed and offset parameters (EffectCraft's time remapping of the layer applies before the effect). |
 
@@ -218,7 +218,8 @@ cargo test -- --test-threads=1          # GPU tests run one at a time
   conversion), parameters, padding from the region of definition, transition to a chosen layer,
   retimer from the frames around the source time, generator and its button, values at other
   times through `params_at`, colour preferences, GPU (CUDA) against CPU, a plug-in crashing its
-  worker while other effects keep rendering; and the raw protocol (hello, version check,
+  worker while other effects keep rendering, frames fetched mid-render through the same plug-in,
+  another binary, and three levels deep; and the raw protocol (hello, version check,
   describe, load, errors, ping, shutdown, renders through an exchange file, a hung plug-in
   stopped before EffectCraft's timeout).
 - The plug-ins come from FilmCraft: `cargo xtask ofx-test-plugins --out <dir>` there, then
