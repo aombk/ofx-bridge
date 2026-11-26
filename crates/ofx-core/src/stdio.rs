@@ -1,0 +1,78 @@
+//! Moves the protocol off file descriptor 1 so plug-ins that `printf` can't corrupt it: the
+//! original stdout is duplicated for the protocol, then stdout (the OS handle and the C
+//! runtime's descriptor) is pointed at stderr.
+
+#![allow(unsafe_code)]
+
+use std::fs::File;
+use std::io::{BufReader, BufWriter, Stdin};
+
+pub fn protocol_streams() -> Result<(BufReader<Stdin>, BufWriter<File>), String> {
+    let out = take_stdout()?;
+    Ok((BufReader::with_capacity(1 << 20, std::io::stdin()), BufWriter::with_capacity(1 << 20, out)))
+}
+
+#[cfg(windows)]
+fn take_stdout() -> Result<File, String> {
+    use std::os::windows::io::{FromRawHandle, RawHandle};
+    use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    unsafe extern "C" {
+        fn _dup2(from: std::ffi::c_int, to: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    // SAFETY: Win32 calls with handles of this process and valid out-pointers; the duplicated
+    // handle is owned by the returned `File` alone.
+    unsafe {
+        let stdout = GetStdHandle(STD_OUTPUT_HANDLE);
+        if stdout.is_null() || stdout == INVALID_HANDLE_VALUE {
+            return Err("no stdout".into());
+        }
+        let mut proto: HANDLE = std::ptr::null_mut();
+        let me = GetCurrentProcess();
+        if DuplicateHandle(me, stdout, me, &mut proto, 0, 0, DUPLICATE_SAME_ACCESS) == 0 {
+            return Err(format!("DuplicateHandle: {}", std::io::Error::last_os_error()));
+        }
+        let stderr = GetStdHandle(STD_ERROR_HANDLE);
+        SetStdHandle(STD_OUTPUT_HANDLE, stderr);
+        // The shared C runtime's descriptor 1, which plug-ins built with /MD print through.
+        _dup2(2, 1);
+        Ok(File::from_raw_handle(proto as RawHandle))
+    }
+}
+
+#[cfg(unix)]
+fn take_stdout() -> Result<File, String> {
+    use std::os::fd::FromRawFd;
+    // SAFETY: plain descriptor calls; the duplicate is owned by the returned `File` alone.
+    unsafe {
+        let proto = libc::dup(1);
+        if proto < 0 {
+            return Err(format!("dup: {}", std::io::Error::last_os_error()));
+        }
+        libc::dup2(2, 1);
+        Ok(File::from_raw_fd(proto))
+    }
+}
+
+/// Exits without running plug-ins' process-exit code: some hang or crash in their DLL
+/// detach / `atexit` handlers, and FilmCraft has its answers already.
+pub fn fast_exit(code: i32) -> ! {
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+        // SAFETY: terminating our own process; nothing runs after this.
+        unsafe { TerminateProcess(GetCurrentProcess(), code as u32) };
+    }
+    #[cfg(unix)]
+    {
+        // SAFETY: `_exit` skips atexit handlers, which is the point.
+        unsafe { libc::_exit(code) };
+    }
+    #[allow(unreachable_code)]
+    std::process::exit(code)
+}

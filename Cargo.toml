@@ -1,0 +1,45 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "apps/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+# C-variadic function definitions (the OFX parameter suite's getValue / setValue).
+rust-version = "1.99"
+publish = false
+
+[workspace.dependencies]
+ofx-protocol = { path = "crates/ofx-protocol" }
+ofx-core = { path = "crates/ofx-core" }
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = "1"
+thiserror = "2"
+log = "0.4"
+libloading = "0.8"
+# EffectCraft's external effect helper protocol (the `serve` side) and its plug-in API 2 types,
+# pinned to the revision the bridge was tested with.
+effectcraft-helper-host = { git = "https://github.com/storytold/effectcraft", rev = "ff41f29c6a6e60e7c09ba4298527b9c540c62c87" }
+effectcraft-effects = { git = "https://github.com/storytold/effectcraft", rev = "ff41f29c6a6e60e7c09ba4298527b9c540c62c87" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+too_many_arguments = "allow"
+needless_range_loop = "allow"
+type_complexity = "allow"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+[profile.dev]
+opt-level = 1
+debug = "line-tables-only"
+
+[profile.release]
+opt-level = 3

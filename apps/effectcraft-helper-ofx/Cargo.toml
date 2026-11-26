@@ -1,0 +1,23 @@
+[package]
+name = "effectcraft-helper-ofx"
+description = "An EffectCraft external effect helper that hosts OpenFX plug-ins with the shared OFX core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "effectcraft-helper-ofx"
+path = "src/main.rs"
+
+[dependencies]
+ofx-core = { workspace = true }
+ofx-protocol = { workspace = true }
+effectcraft-helper-host = { workspace = true }
+effectcraft-effects = { workspace = true }
+serde_json = { workspace = true }
+log = { workspace = true }
