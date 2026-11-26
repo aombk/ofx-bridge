@@ -71,6 +71,26 @@ The helper keeps its files in the folder EffectCraft gives it (`EFFECTCRAFT_HELP
 | Colour management (OFX 1.5) | See below. |
 | Messages | Errors a plug-in posts during a failed render are part of EffectCraft's ⚠ message; all messages go to EffectCraft's log. |
 
+### Checked in EffectCraft
+
+EffectCraft `ff41f29c`, release build, Windows 10 / RTX 4060 Ti, helper in `helpers/`, driven over
+its control channel (`effect.helpers.scan`, `effect.apply` on an adjustment layer over the demo
+project, `render.frame`, `effect.plugins.list` for errors):
+
+| Plug-in | Result |
+|---|---|
+| String Theory Caustic Light | renders on **CUDA** (its 1024 first parameters shown, of 4711) |
+| ia pixelArt | renders on **CUDA** |
+| Red Giant Mojo II | renders (CPU path), grades the picture |
+| Frischluft Depth Of Field | renders (CPU path; trial watermark) |
+| OpenFX SDK Invert (Support) | loaded while the app ran (Load Plug-ins Through Helper), rendered |
+
+39 effects registered from the standard folder plus the loaded one. Described but not tried:
+Dehancer Pro, Nano, Cosmo II, Magic Bullet Looks / Film / Renoiser, Topaz, ia glitch / lineGen /
+pixelCam, Out Of Focus, the DaVinci Resolve renderer. Red Giant Universe and Neat Video list no
+plug-ins (they accept only hosts they know; `EFFECTCRAFT_OFX_HOST_NAME` exists for that, but
+using another product's host name is the user's call).
+
 ### Colour
 
 EffectCraft's frames are premultiplied RGBA `f32` in the project's working values. A default
@@ -96,10 +116,13 @@ your project is linear.
 - **New plug-ins while EffectCraft runs:** Effect ▸ **Load Plug-ins Through Helper…** and pick the
   plug-in or its folder (or the whole OFX folder): the helper answers with the effects that are
   new, and EffectCraft registers them at once. Picked folders are remembered for the next launch.
+  Checked in EffectCraft: loading `SupportInvert.ofx.bundle` while the app ran registered
+  `ofx.net.sf.openfx.invertPlugin` in 0.9 s, and it applied and rendered at once.
 - Effect ▸ Scan for Effect Helpers does **not** pick up new plug-ins while the helper runs:
-  EffectCraft doesn't start a helper that is running again. After a restart of the helper (for
-  example after a plug-in crashed it) EffectCraft re-describes it but registers only effects
-  loaded through `load` again; the others appear at EffectCraft's next launch.
+  EffectCraft doesn't start a running helper again (checked: the second scan starts nothing and
+  loads nothing). After a restart of the helper (for example after a plug-in crashed it)
+  EffectCraft re-describes it but registers nothing new from that; a Load (which lists every
+  effect the folders hold) does, and the next launch does.
 - An **updated** binary is described again, but a binary already loaded into the running helper
   stays loaded until the helper restarts (OFX binaries can't be unloaded safely); removed
   plug-ins' effects stay registered until EffectCraft restarts (EffectCraft can't unregister
@@ -135,10 +158,17 @@ The protocol moves pixels through a file. For a GPU plug-in the helper uploads t
 and downloads the result. Measured with the OpenFX SDK's GPUGain at 1920 × 1080 (RTX 4060 Ti,
 release build, `cargo test --release -p effectcraft-helper-ofx --test it protocol_gpu -- --nocapture`):
 
-| | helper's render step (upload, render, download) | helper's work for the frame | the whole request, pipe and exchange file included |
+| | the core's render step (upload, render, download) | the helper's whole render (with flipping rows into OFX order) | the request seen from EffectCraft's side (pipe, exchange file read and written by `serve`) |
 |---|---|---|---|
-| CUDA | see `docs/measurements.md` | | |
-| CPU | | | |
+| CUDA | ≈ 20–26 ms | ≈ 45–53 ms | ≈ 120–165 ms |
+| CPU (same plug-in, `gpu: "cpu"`) | ≈ 8 ms | ≈ 21–32 ms | ≈ 90–125 ms |
+
+So the GPU path costs about 12–18 ms more per 1080p frame than the plug-in's CPU path here: two
+unpinned 33 MB copies over PCIe (FilmCraft's zero-copy path costs about 0.5 ms). The larger cost
+is the protocol's: reading and writing 33 MB of exchange file per side and per frame. For a
+heavy plug-in (Caustic Light, Dehancer, Topaz) the GPU still wins by far; for a trivial one it
+doesn't. In EffectCraft, String Theory's Caustic Light renders on CUDA at about 0.6 s per frame of
+the demo comp (whole comp, 1080p).
 
 ## Layout
 
