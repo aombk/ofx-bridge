@@ -56,7 +56,7 @@ the offsets EffectCraft names. A worker is started when one of its binary's effe
 
 **Update:** quit EffectCraft (a running helper keeps its program in use), replace the `.exe`,
 start EffectCraft and scan again. **Uninstall:** delete the `.exe`, and the helper's files in the
-settings folder (`ofx-descriptions.json`, `ofx-helper.json`, below).
+settings folder (`ofx-descriptions.json`, `ofx-helper.json`, `ofx-helper.log`, below).
 
 ### From source
 
@@ -74,6 +74,7 @@ The helper keeps its files in the folder EffectCraft gives it (`EFFECTCRAFT_HELP
 |---|---|
 | `ofx-descriptions.json` | Each binary's description, by path, size and modification time. Each new or changed binary is described once in a throw-away copy of the helper, so a plug-in that crashes or hangs while it loads costs only its own effects. |
 | `ofx-helper.json` | `{"folders": [...], "standard_folder": true, "gpu": "cuda,opencl,opengl"}`: folders handed over with Load Plug-ins Through Helper (searched again at every launch), whether the standard folder is searched, and the GPU APIs plug-ins may use (`cpu`: none). |
+| `ofx-helper.log` | Warnings and errors of the helper and its workers (plug-in error messages, crashes, parameters left out), always written: EffectCraft logs a helper's output at info level, which `effectcraft-cli` hides unless `RUST_LOG=info`. Started again past 4 MB (`ofx-helper.1.log`). |
 
 | Variable | What |
 |---|---|
@@ -81,7 +82,20 @@ The helper keeps its files in the folder EffectCraft gives it (`EFFECTCRAFT_HELP
 | `EFFECTCRAFT_OFX_PATH`, `OFX_PLUGIN_PATH` | More plug-in folders. |
 | `OFX_GPU` | `cuda`, `opencl`, `opengl` (comma-separated) or `cpu`, as `gpu` above. |
 | `EFFECTCRAFT_OFX_HOST_NAME` | The host name told to plug-ins (default `org.effectcraft.EffectCraft`), for plug-ins that only run in hosts they know. |
-| `EFFECTCRAFT_OFX_DEBUG=1` | Debug log on stderr (EffectCraft's log), with per-frame timings; `trace`: also every property a plug-in reads or sets (to find out why one fails). |
+| `EFFECTCRAFT_OFX_RENDER_MODE` | `interactive` or `final`: what plug-ins are told about renders (below). Unset: final when `effectcraft-cli` started the helper, else interactive. |
+| `EFFECTCRAFT_OFX_DEBUG=1` | Debug log on stderr (EffectCraft's log), with per-frame timings (images, inputs / uploads, plug-in, output / downloads, back into the frame; the router's round trip) and repeated plug-in messages; `trace`: also every property a plug-in reads or sets (to find out why one fails). |
+
+**Interactive or final.** EffectCraft's protocol doesn't say whether a frame is for the viewer or
+an export, but plug-ins choose quality by it (`kOfxImageEffectPropInteractiveRenderStatus`,
+`…RenderQualityDraft`, `…SequentialRenderStatus`; ia pixelCam's Quality **Auto** uses its Render
+samples only for final renders). The helper decides once, when EffectCraft starts it:
+`EFFECTCRAFT_OFX_RENDER_MODE`, else **final** when the program that started it is
+`effectcraft-cli` (it has no viewer: every frame it renders is output), else **interactive** (the
+desktop app, its render queue included: start EffectCraft with `EFFECTCRAFT_OFX_RENDER_MODE=final`
+for final-quality exports from the app). Interactive frames at reduced resolution (scale < 1) are
+drafts; a final frame right after the one the same effect rendered last is sequential (the render
+queue renders out of order, so this is rare). Checked with ia renderProbe through `effectcraft-cli`:
+interactive 1/0/0, final 0/0/0 with sequential on frames in a row.
 
 ## What works
 
@@ -95,13 +109,26 @@ The helper keeps its files in the folder EffectCraft gives it (`EFFECTCRAFT_HELP
 | Temporal clip access | The frames a plug-in says it needs (`GetFramesNeeded`, up to 16 nearest) come through `input_at` before it renders; others it asks for while rendering are fetched on demand, also when making them needs other OpenFX effects (nested renders, below). |
 | Values at other times (`getValueAtTime`, derivatives, integrals) | EffectCraft's own keyframes and expressions, through `params_at`. |
 | Region of definition beyond the layer (glows, shadows) | `padding`: the frame grows by what the plug-in draws past the layer, up to half the layer per side (4096 px at most). |
-| Parameters | double / integer → slider (integer: whole numbers; 2D / 3D: one slider per component), angle → angle, boolean → checkbox, choice → popup, 2D position (`XY` types) → point, 3D position (`XYZ`) → point3, RGB / RGBA → colour, string → text, custom → hidden text, secret → hidden (its value as JSON). Group paths are set (`group`). Keyframes, expressions and Effect Controls work as for any effect. |
-| Push buttons | A checkbox **“<label> (toggle to press)”**: each change of its value (on or off) presses the button once, at the next render. |
-| Values the plug-in sets itself (in reaction to an edit, from a button) | Kept in the helper while you don't change that parameter in EffectCraft (only changed values are sent). They aren't written to the project. |
+| Parameters | double / integer → slider (integer: whole numbers; 2D / 3D: one slider per component), angle → angle, boolean → checkbox, choice → popup, 2D position (`XY` types) → point, 3D position (`XYZ`) → point3, RGB / RGBA → colour, string → text, custom → hidden text. **Secret** parameters (the plug-in's own state: ia glitch has 405) are all kept in **one** hidden parameter, `ofx_secret_state`, a JSON object `{"<OFX name>": value}` (scripts may set it). Group paths are set (`group`); groups and pages cost nothing. EffectCraft takes at most 1024 parameters: over that, hidden custom parameters go first, then separator buttons (`sep…`, or labels without letters), then the plug-in's last ones (never inputs or the state); a text parameter at the top, **⚠ N parameters not shown**, lists them, and so does the scan's `errors` (the plug-in keeps its own values for them). Keyframes, expressions and Effect Controls work as for any effect; a value that moves with its keyframes reaches the plug-in as a time change (`kOfxChangeTime`), only edits as user edits. |
+| Push buttons | A checkbox **“<label> (toggle to press)”**: each change of its value (on or off) presses the button once, at the next render. A checkbox on at an effect's first render in a session presses once (toggled before the first render, or saved on: a reopened project presses it again, which redoes what the press did, as the plug-in's own values aren't saved). During the press the plug-in can read its input (a palette captured from the frame). |
+| Values the plug-in sets itself (in reaction to an edit, from a button) | Kept in the helper while you don't change that parameter in EffectCraft (only changed values are sent). They aren't written to the project: the protocol has no way to (see [docs/effectcraft-protocol-requests.md](docs/effectcraft-protocol-requests.md)). Values a plug-in sets when created (ia glitch's random seed) give way to the project's, so a project renders the same in every session. |
 | GPU (OFX 1.5 CUDA, OpenCL buffers, OpenGL) | Plug-ins that support one render on it: the helper uploads the frame from the exchange file and downloads the result. CUDA first, then OpenCL, then OpenGL (a plug-in that *needs* an API gets it). |
 | Bit depths | Plug-ins that don't take float pictures get 8- / 16-bit / half pictures, converted by the helper. |
 | Colour management (OFX 1.5) | See below. |
-| Messages | Errors a plug-in posts during a failed render are part of EffectCraft's ⚠ message; all messages go to EffectCraft's log. |
+| Messages | Errors a plug-in posts during a failed render are part of EffectCraft's ⚠ message; all messages go to EffectCraft's log (each text once; errors and warnings also to `ofx-helper.log`). |
+
+### Projects saved with an earlier helper
+
+EffectCraft keeps an effect's properties as they were saved and sends only the ones the current
+manifest has. A project saved before secret parameters were packed (or before the 1024 limit was
+spent this way) still opens and renders the same (checked: ia glitch, `b_glitch_norand`, frame at
+1.5 s identical with the old and the new helper): its old per-secret hidden properties are kept
+in the file but no longer sent (they only ever held the plug-in's defaults, unless a script set
+them: set them again in `ofx_secret_state`), and the packed state, missing there, is its default.
+Parameters the new manifest adds (ia glitch's matte controls) aren't added to an effect loaded
+from such a project, and read as 0 / off / the first option there rather than the plug-in's
+default; apply the effect again to get them. The helper can't migrate this itself: it only ever
+sees the manifest's values (see [docs/effectcraft-protocol-requests.md](docs/effectcraft-protocol-requests.md)).
 
 ### Checked in EffectCraft
 
@@ -184,11 +211,11 @@ What EffectCraft's helper protocol can't carry, compared with FilmCraft's own in
 | Custom parameters | read-only text | hidden text (kept with the project, not editable). |
 | Groups and pages | twirls / pages | flat list; the group path is set (informational in API 2). |
 | Push buttons | buttons, plug-in dialogs, questions | checkbox that presses once per change; a plug-in's questions are answered No; a dialog it opens is its own window and blocks the render until it closes (EffectCraft's render timeout applies). |
-| Values and keyframes a plug-in sets | written to the project (undoable) | **kept in the helper only** (the protocol can't change EffectCraft's values); lost when the helper restarts. |
+| Values and keyframes a plug-in sets | written to the project (undoable) | **kept in the helper only** (the protocol can't change EffectCraft's values); lost when the helper restarts. What EffectCraft would need: [docs/effectcraft-protocol-requests.md](docs/effectcraft-protocol-requests.md). |
 | Live parameter state (disable / hide / relabel, changing choice options) | follows the plug-in | **not possible**: a manifest is fixed when it is registered. |
 | Keyframe times (`getNumKeys`, `getKeyTime`) | exact | none (EffectCraft doesn't send them); values at other times are exact. |
 | Progress bars, cancel | Events panel, cancel | log only. |
-| GPU zero-copy (plug-in renders straight from the compositor's GPU memory) | yes (Vulkan / DX12 export, CUDA / OpenCL / OpenGL import) | **no**: pixels travel through the CPU exchange file; GPU plug-ins render from an upload (cost below). |
+| GPU zero-copy (plug-in renders straight from the compositor's GPU memory) | yes (Vulkan / DX12 export, CUDA / OpenCL / OpenGL import) | **no**: pixels travel through the CPU exchange file; GPU plug-ins render from a pinned upload (cost below; what EffectCraft would need: [docs/gpu-sharing-proposal.md](docs/gpu-sharing-proposal.md)). |
 | Colour | the sequence's working space, many colourspaces converted | sRGB-encoded or linear Rec. 709 only, chosen by an environment variable (the protocol doesn't carry the project's colour settings). |
 | Pixel aspect, fields | anamorphic media, progressive | square pixels, progressive. |
 | Crash isolation | one helper process per binary | **the same**: one worker process per binary. A plug-in that crashes (or exits, or hangs past 90 % of `EFFECTCRAFT_HELPER_TIMEOUT`) fails that render with an `error` (⚠ on the effect, “the plug-in's worker process (X.ofx) failed: it crashed with 0xC0000005 (access violation) in X.ofx+0x32D50 reading 0x28…”, with a stack trace in EffectCraft's log); the next render starts a new worker, and every other effect keeps rendering; EffectCraft never sees the helper stop, so it doesn't restart it or turn the effect off. A binary that crashes 3 times in a row is left alone for 30 s. What a plug-in set itself (values, see above) is lost with its worker. Describing is isolated per binary too. |
@@ -198,21 +225,26 @@ What EffectCraft's helper protocol can't carry, compared with FilmCraft's own in
 
 ### GPU cost
 
-The protocol moves pixels through a file. For a GPU plug-in the helper uploads the frame from it
-and downloads the result. Measured with the OpenFX SDK's GPUGain at 1920 × 1080 (RTX 4060 Ti,
-release build, `cargo test --release -p effectcraft-helper-ofx --test it protocol_gpu -- --nocapture`):
+The protocol moves pixels through a file. Workers **map** it and render the frame in place (no
+read and write-back of each frame); the frame's OFX copy (rows flipped) and the output go through
+a shared memory region of the worker's own, the same pages every frame, **pinned** for CUDA, so
+uploads and downloads are DMA; device buffers are pooled. Per 1080p frame through
+`effectcraft-cli` (RTX 4060 Ti, release build, the router's round trip per request, median of 12
+frames; `EFFECTCRAFT_OFX_DEBUG=1` prints the stages):
 
-| | the core's render step (upload, render, download) | the helper's whole render (with flipping rows into OFX order) | the request seen from EffectCraft's side (pipe, exchange file read and written by `serve`) |
+| | before (`serve`'s copies, pageable uploads) | now | now: flip in / upload / plug-in + download / flip out |
 |---|---|---|---|
-| CUDA | ≈ 20–26 ms | ≈ 45–53 ms | ≈ 120–165 ms |
-| CPU (same plug-in, `gpu: "cpu"`) | ≈ 8 ms | ≈ 21–32 ms | ≈ 90–125 ms |
+| ia pixelCam, Preview 16 samples | ≈ 123 ms | ≈ 26 ms | 5 / 5.5 / 10 / 5 |
+| ia pixelCam, Render 256 samples | ≈ 162 ms | ≈ 79 ms | 4 / 5.5 / 63 / 4 |
+| ia glitch, Block + VHS + Time | ≈ 166 ms | ≈ 33 ms | 10 / 8 / 9 / 6 |
+| ia lineGen, defaults | ≈ 96 ms | ≈ 29 ms | 5 / 6 / 11 / 4 |
+| OpenFX SDK GPUGain (`protocol_gpu` test, debug build) | ≈ 120–165 ms | ≈ 20 ms (CPU path ≈ 12 ms) | |
 
-So the GPU path costs about 12–18 ms more per 1080p frame than the plug-in's CPU path here: two
-unpinned 33 MB copies over PCIe (FilmCraft's zero-copy path costs about 0.5 ms). The larger cost
-is the protocol's: reading and writing 33 MB of exchange file per side and per frame. For a
-heavy plug-in (Caustic Light, Dehancer, Topaz) the GPU still wins by far; for a trivial one it
-doesn't. In EffectCraft, String Theory's Caustic Light renders on CUDA at about 0.6 s per frame of
-the demo comp (whole comp, 1080p).
+What's left on the helper's side is two CPU copies (rows into OFX order and back) and two PCIe
+copies; EffectCraft's own side (reading the frame back from its compositor, writing and reading
+the file) comes on top. Copies are synchronous: v1 never says which frame comes next, so there is
+nothing to prefetch. True zero-copy needs EffectCraft to share GPU memory:
+[docs/gpu-sharing-proposal.md](docs/gpu-sharing-proposal.md).
 
 ## Layout
 
@@ -220,7 +252,7 @@ the demo comp (whole comp, 1080p).
 |---|---|
 | `crates/ofx-core` | The OFX host as a library (from FilmCraft): suites, properties, parameters, CUDA / OpenCL / OpenGL, colour management, overlays, depth conversion. `frontend::Frontend` is what an app answers during a request; `Host` is the API. |
 | `crates/ofx-protocol` | The core's data model, which is FilmCraft's helper protocol (`PluginInfo`, `RenderRequest`, …). |
-| `apps/effectcraft-helper-ofx` | EffectCraft's front-end: the helper program. `router.rs` (the process EffectCraft talks to: workers, crashes, nested renders), `catalog.rs` (finding and describing binaries), `params.rs` (OFX parameters ⇄ plug-in API 2), `effect.rs` (a worker's instances, padding, renders), `pixels.rs`, `colour.rs`. `tests/plugins/ec_worker_test.cpp`: a test plug-in that crashes, hangs or reads other frames on demand. |
+| `apps/effectcraft-helper-ofx` | EffectCraft's front-end: the helper program. `router.rs` (the process EffectCraft talks to: workers, crashes, nested renders), `catalog.rs` (finding and describing binaries), `params.rs` (OFX parameters ⇄ plug-in API 2), `effect.rs` (a worker's instances, padding, renders), `wserve.rs` (a worker's side of the protocol, the exchange file mapped), `mode.rs` (interactive or final renders), `pixels.rs`, `colour.rs`. `tests/plugins/ec_worker_test.cpp`: a test plug-in that crashes, hangs, reads other frames on demand, and reports its render status, change reasons and button presses. `docs/`: what EffectCraft's protocol would need (write-back, render status, log levels, GPU frames). |
 | `package.ps1`, `NOTICE`, `licenses/` | The Windows package (see Install) and the third-party notices it carries. `tools/build-test-plugin.ps1`: this repository's test plug-in. |
 | `apps/filmcraft-ofx-host` | FilmCraft's front-end on the same core: the `filmcraft-ofx-host` program FilmCraft runs, behaving as on FilmCraft's branch. |
 
