@@ -451,6 +451,15 @@ fn a_frame_asked_for_mid_render_may_need_another_openfx_effect() {
 
 // ------------------------------------------------------------------ the protocol, line by line
 
+/// Writes the frame exchange file as EffectCraft does: in place, never truncated (the helper's
+/// workers map it, and a mapped file can't be truncated on Windows).
+fn overwrite(path: &std::path::Path, bytes: impl AsRef<[u8]>) -> std::io::Result<()> {
+    use std::io::{Seek, SeekFrom};
+    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(path)?;
+    f.seek(SeekFrom::Start(0))?;
+    f.write_all(bytes.as_ref())
+}
+
 /// The helper over raw pipes: requests are JSON lines, replies `@ec-helper ` lines. Its stderr
 /// is kept in `log`.
 struct Raw {
@@ -521,7 +530,7 @@ impl Drop for Raw {
 #[test]
 fn protocol_hello_describe_load_ping_and_shutdown() {
     let frames = std::env::temp_dir().join(format!("ofx-bridge-frames-{}", std::process::id()));
-    std::fs::write(&frames, vec![0u8; 1024]).expect("frames file");
+    overwrite(&frames, vec![0u8; 1024]).expect("frames file");
     let mut h = Raw::start("raw", Some("cpu"));
     h.send(serde_json::json!({"op": "hello", "version": 2, "frames": frames}));
     assert_eq!(h.reply()["op"], "error", "another protocol version is refused");
@@ -589,7 +598,7 @@ fn raw_gain_1080p(name: &str, gpu: Option<&str>) -> ([f32; 4], f64, Raw) {
     let px: Vec<[f32; 4]> = vec![[0.2, 0.4, 0.6, 1.0]; (w * h) as usize];
     let mut raw = Raw::start(name, gpu);
     raw.send(serde_json::json!({"op": "hello", "version": 1, "frames": frames.clone()}));
-    std::fs::write(&frames, bytemuck::cast_slice::<[f32; 4], u8>(&px)).expect("frames file");
+    overwrite(&frames, bytemuck::cast_slice::<[f32; 4], u8>(&px)).expect("frames file");
     assert_eq!(raw.reply()["op"], "hello");
     raw.send(serde_json::json!({"op": "describe"}));
     let d = raw.reply();
@@ -602,7 +611,7 @@ fn raw_gain_1080p(name: &str, gpu: Option<&str>) -> ([f32; 4], f64, Raw) {
     let mut ms = 0.0;
     let n = 6;
     for i in 0..n {
-        std::fs::write(&frames, bytemuck::cast_slice::<[f32; 4], u8>(&px)).expect("frames file");
+        overwrite(&frames, bytemuck::cast_slice::<[f32; 4], u8>(&px)).expect("frames file");
         let t = Instant::now();
         raw.send(render.clone());
         let r = raw.reply();
@@ -642,7 +651,7 @@ fn protocol_a_hung_plugin_is_stopped_before_effectcraft_gives_up_on_the_helper()
     let (w, h) = (4u32, 2u32);
     let frames = std::env::temp_dir().join(format!("ofx-bridge-frames-hang-{}", std::process::id()));
     let px: Vec<[f32; 4]> = vec![[0.5, 0.5, 0.5, 1.0]; (w * h) as usize];
-    std::fs::write(&frames, bytemuck::cast_slice::<[f32; 4], u8>(&px)).expect("frames file");
+    overwrite(&frames, bytemuck::cast_slice::<[f32; 4], u8>(&px)).expect("frames file");
     // EffectCraft would stop the whole helper after 4 s; the router stops the worker before
     let mut raw = Raw::start_with("hang", Some("cpu"), &[("EFFECTCRAFT_HELPER_TIMEOUT", "4")]);
     raw.send(serde_json::json!({"op": "hello", "version": 1, "frames": frames.clone()}));
@@ -732,7 +741,7 @@ fn protocol_final_renders_are_not_interactive_and_frames_in_a_row_are_sequential
     let (w, h) = (4u32, 2u32);
     let frames = std::env::temp_dir().join(format!("ofx-bridge-frames-final-{}", std::process::id()));
     let px: Vec<[f32; 4]> = vec![[0.5, 0.5, 0.5, 1.0]; (w * h) as usize];
-    std::fs::write(&frames, bytemuck::cast_slice::<[f32; 4], u8>(&px)).expect("frames file");
+    overwrite(&frames, bytemuck::cast_slice::<[f32; 4], u8>(&px)).expect("frames file");
     let mut raw = Raw::start_with("final", Some("cpu"), &[("EFFECTCRAFT_OFX_RENDER_MODE", "final")]);
     raw.send(serde_json::json!({"op": "hello", "version": 1, "frames": frames.clone()}));
     assert_eq!(raw.reply()["op"], "hello");
@@ -744,7 +753,7 @@ fn protocol_final_renders_are_not_interactive_and_frames_in_a_row_are_sequential
     let mut said = Vec::new();
     // frames 25, 26 (in a row), then 30
     for t in [1.0, 1.04, 1.2] {
-        std::fs::write(&frames, bytemuck::cast_slice::<[f32; 4], u8>(&px)).expect("frames file");
+        overwrite(&frames, bytemuck::cast_slice::<[f32; 4], u8>(&px)).expect("frames file");
         raw.send(serde_json::json!({"op": "render", "effect": m["id"], "instance": 1, "time": t, "frame": frame, "layer_size": [w, h],
             "flat": flat, "texts": texts, "frame_rate": 25, "frame_range": null}));
         let r = raw.reply();

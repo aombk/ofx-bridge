@@ -549,8 +549,12 @@ impl<R: BufRead, W: Write> Router<R, W> {
             }
         };
         self.depth += 1;
+        let asked = Instant::now();
         let r = self.converse(id, line, instance);
         self.depth -= 1;
+        // what the worker's own timings leave out: the protocol (pipes) and reading and writing
+        // the frame exchange file
+        log::debug!("{name}: the worker answered in {:.1} ms", asked.elapsed().as_secs_f64() * 1000.0);
         match r? {
             Ok(()) => {
                 self.trouble.remove(&def.binary);

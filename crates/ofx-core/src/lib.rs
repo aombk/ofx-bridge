@@ -39,7 +39,7 @@ pub mod objects;
 mod opencl;
 mod props;
 pub mod region;
-mod shm;
+pub mod shm;
 pub mod stdio;
 pub mod suites;
 

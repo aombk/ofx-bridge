@@ -96,6 +96,9 @@ pub struct Rendered {
     pub keys: Vec<KeyOp>,
     /// The output's colourspace (colour-managed renders).
     pub output_colourspace: Option<String>,
+    /// Milliseconds spent getting the inputs ready (conversions, uploads to the GPU), in the
+    /// plug-in's render actions, and writing the output (downloads, conversions).
+    pub timings: [f64; 3],
     /// The clips' preferred colourspaces now (colour-managed renders).
     pub preferred: BTreeMap<String, Vec<String>>,
 }
@@ -938,6 +941,7 @@ impl Host {
     }
 
     fn render_once(&mut self, req: &RenderRequest, blobs: &[Vec<u8>]) -> Result<Rendered, String> {
+        let started = std::time::Instant::now();
         for desc in req.inputs.values().chain(std::iter::once(&req.output)) {
             if let ImageMemory::Shared { name, len, .. } = &desc.memory
                 && !self.mappings.contains_key(name)
@@ -947,10 +951,13 @@ impl Host {
                 }
                 let m = Mapping::open(name, *len)?;
                 // Pinned memory makes CUDA uploads and downloads several times faster.
-                if let Some(c) = &self.cuda
-                    && c.pin(m.base(), m.len())
-                {
-                    self.pinned.push(m.base() as usize);
+                if let Some(c) = &self.cuda {
+                    if c.pin(m.base(), m.len()) {
+                        self.pinned.push(m.base() as usize);
+                        log::debug!("shared memory {name} ({} MB) pinned for CUDA copies", m.len() >> 20);
+                    } else {
+                        log::debug!("shared memory {name} couldn't be pinned: CUDA copies from it are slower");
+                    }
                 }
                 self.mappings.insert(name.clone(), m);
             }
@@ -1298,6 +1305,7 @@ impl Host {
                 return Err(e);
             }
         }
+        let prepared_at = started.elapsed();
         let mut result = if empty {
             Ok(None)
         } else {
@@ -1308,6 +1316,8 @@ impl Host {
                 _ => render_actions(plugin.entry, &inst.effect, req, window, gpu, None),
             })
         };
+        // (the plug-in may queue GPU work it doesn't wait for: that is counted in the download)
+        let rendered_at = started.elapsed();
         // what the plug-in drew goes into the output buffer (unless it said identity or failed)
         if let (Some(Gpu::OpenGl(g)), Some(t)) = (gpu, target) {
             let rendered = matches!(result, Ok(None));
@@ -1433,7 +1443,10 @@ impl Host {
             region::clear_outside(out, usize::try_from(req.output.row_bytes).map_err(|_| "rows too long")?, req.output.bounds, window);
         }
         let preferred = if req.colour.is_some() { preferred_colourspaces(&inst.effect) } else { BTreeMap::new() };
+        let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
+        let timings = [ms(prepared_at), ms(rendered_at.saturating_sub(prepared_at)), ms(started.elapsed().saturating_sub(rendered_at))];
         Ok(Rendered {
+            timings,
             pixels: out_blob,
             gpu: gpu.map(Gpu::api),
             changed: plugin_changed,

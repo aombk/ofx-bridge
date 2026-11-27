@@ -77,6 +77,17 @@ pub fn to_ofx(pixels: &[[f32; 4]], width: u32, height: u32) -> Vec<u8> {
     out
 }
 
+/// [`to_ofx`] into `out` (at least `pixels.len() * 16` bytes).
+pub fn to_ofx_into(pixels: &[[f32; 4]], width: u32, height: u32, out: &mut [u8]) {
+    let w = width as usize;
+    let row_bytes = w * 16;
+    for (i, dst) in out.chunks_exact_mut(row_bytes).take(height as usize).enumerate() {
+        if let Some(r) = pixels.get((height as usize - 1 - i) * w..(height as usize - i) * w) {
+            dst.copy_from_slice(bytemuck::cast_slice(r));
+        }
+    }
+}
+
 /// An OFX image's bytes (bottom row first) into EffectCraft's rows (top first). Rows the bytes
 /// don't cover are left as they are.
 pub fn from_ofx(bytes: &[u8], width: u32, height: u32, out: &mut [[f32; 4]]) {
@@ -123,5 +134,8 @@ mod tests {
         let mut back = vec![[0.0; 4]; 6];
         from_ofx(&bytes, 3, 2, &mut back);
         assert_eq!(back, px);
+        let mut into = vec![0u8; bytes.len()];
+        to_ofx_into(&px, 3, 2, &mut into);
+        assert_eq!(into, bytes);
     }
 }

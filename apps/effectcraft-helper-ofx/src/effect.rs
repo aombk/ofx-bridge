@@ -68,7 +68,40 @@ struct Bridge {
     instances: HashMap<u64, Inst>,
 }
 
+/// A worker's own shared memory region for the frame's OFX copy and the plug-in's output: the
+/// same pages every frame, which the core pins for the GPU (copies at full PCIe speed, no fresh
+/// 33 MB allocations per 1080p frame).
+struct Staging {
+    name: String,
+    map: ofx_core::shm::Mapping,
+}
+
+impl Staging {
+    /// Room for two pictures of `bytes` each (input, output), made again larger as needed.
+    fn at_least(have: &mut Option<Staging>, bytes: usize) -> Option<&Staging> {
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let need = Staging::output_offset(bytes) + bytes;
+        if have.as_ref().is_none_or(|s| s.map.len() < need) {
+            // a little more, so a slightly larger frame (padding) doesn't make it again
+            let len = (need + need / 8).next_multiple_of(1 << 16);
+            let name = format!("ofx-bridge-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+            match ofx_core::shm::Mapping::create(&name, len as u64) {
+                Ok(map) => *have = Some(Staging { name, map }),
+                Err(e) => {
+                    log::warn!("no staging memory ({e}): frames go through ordinary memory");
+                    *have = None;
+                }
+            }
+        }
+        have.as_ref()
+    }
+    fn output_offset(bytes: usize) -> usize {
+        bytes.next_multiple_of(4096)
+    }
+}
+
 thread_local! {
+    static STAGING: RefCell<Option<Staging>> = const { RefCell::new(None) };
     static BRIDGE: RefCell<Bridge> = RefCell::new(Bridge::default());
     /// The errors a plug-in posted when an instance last failed, by EffectCraft's instance key:
     /// plug-ins often post them once, so later failures quote them again (EffectCraft shows the
@@ -330,7 +363,42 @@ impl OfxEffect {
             blobs.push(bytes);
             ImageDesc::packed(b, ImageMemory::Blob { index: u32::try_from(blobs.len() - 1).unwrap_or(u32::MAX) })
         };
-        if let Some(m) = self.main_clip() {
+        let frame_bytes = geo.pixels() * 16;
+        let staged = STAGING.with(|s| Staging::at_least(&mut s.borrow_mut(), frame_bytes).map(|s| (s.name.clone(), s.map.len())));
+        let staging = |f: &mut dyn FnMut(&mut [u8])| {
+            STAGING.with(|s| {
+                if let Some(s) = s.borrow().as_ref() {
+                    f(s.map.bytes());
+                }
+            })
+        };
+        let staged_desc = |b: [i32; 4], offset: usize| {
+            staged.as_ref().map(|(name, len)| ImageDesc::packed(b, ImageMemory::Shared { name: name.clone(), len: *len as u64, offset: offset as u64 }))
+        };
+        let mut main_staged = false;
+        if let Some(m) = self.main_clip()
+            && staged.is_some()
+            && source_time.map(f64::floor).is_none_or(|f| (f - now).abs() <= 1e-6)
+        {
+            // the frame's OFX copy straight into the staging memory
+            let converted;
+            let px: &[[f32; 4]] = if enc(m) == working {
+                frame.pixels
+            } else {
+                let mut c = frame.pixels.to_vec();
+                colour::convert(&mut c, working, enc(m));
+                converted = c;
+                &converted
+            };
+            staging(&mut |b| pixels::to_ofx_into(px, geo.width, geo.height, &mut b[..frame_bytes]));
+            if let Some(d) = staged_desc(bounds, 0) {
+                inputs.insert(m.to_string(), d);
+                main_staged = true;
+            }
+        }
+        if let Some(m) = self.main_clip()
+            && !main_staged
+        {
             let at_source = source_time.map(f64::floor).filter(|f| (f - now).abs() > 1e-6);
             let image = match at_source {
                 Some(f) => host.input_at(f / fps).and_then(|img| image_bytes(&img, &geo, working, enc(m))),
@@ -384,7 +452,7 @@ impl OfxEffect {
                 keys: BTreeMap::new(),
                 inputs,
                 other_frames,
-                output: ImageDesc::packed(bounds, ImageMemory::Blob { index: 0 }),
+                output: staged_desc(bounds, Staging::output_offset(frame_bytes)).unwrap_or_else(|| ImageDesc::packed(bounds, ImageMemory::Blob { index: 0 })),
                 gpu: api,
                 pixel_aspect: 1.0,
                 colour: render_colour,
@@ -454,7 +522,13 @@ impl OfxEffect {
         })?;
         LAST_NOTES.with(|l| l.borrow_mut().remove(&key));
         let (done, core) = done;
-        pixels::from_ofx(&done.pixels, geo.width, geo.height, frame.pixels);
+        let back = std::time::Instant::now();
+        if staged.is_some() {
+            let out = Staging::output_offset(frame_bytes);
+            staging(&mut |b| pixels::from_ofx(&b[out..out + frame_bytes], geo.width, geo.height, frame.pixels));
+        } else {
+            pixels::from_ofx(&done.pixels, geo.width, geo.height, frame.pixels);
+        }
         if style.is_some() {
             let out = done.output_colourspace.as_deref().and_then(colour::parse).unwrap_or(working);
             if out != working {
@@ -462,14 +536,18 @@ impl OfxEffect {
             }
         }
         log::debug!(
-            "{}: {}×{} on {:?}: {:.1} ms (images {:.1} ms, the core's render with uploads and downloads {:.1} ms)",
+            "{}: {}×{} on {:?}: {:.1} ms (images {:.1} ms, the core's render with uploads and downloads {:.1} ms: inputs {:.1}, plug-in {:.1}, output {:.1}; back into the frame {:.1} ms)",
             def.described.manifest.name,
             geo.width,
             geo.height,
             done.gpu,
             started.elapsed().as_secs_f64() * 1000.0,
             gathered.as_secs_f64() * 1000.0,
-            core.as_secs_f64() * 1000.0
+            core.as_secs_f64() * 1000.0,
+            done.timings[0],
+            done.timings[1],
+            done.timings[2],
+            back.elapsed().as_secs_f64() * 1000.0
         );
         Ok(())
     }

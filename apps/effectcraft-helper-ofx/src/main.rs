@@ -20,6 +20,7 @@ mod mode;
 mod params;
 mod pixels;
 mod router;
+mod wserve;
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -27,7 +28,7 @@ use std::sync::Arc;
 
 use effectcraft_effects::plugin::EffectPlugin;
 use effectcraft_helper_host::protocol::HELPER_ARG;
-use effectcraft_helper_host::serve::{Provider, serve_io};
+use effectcraft_helper_host::serve::Provider;
 
 use crate::catalog::{Catalog, Description};
 use crate::effect::{EffectDef, OfxEffect};
@@ -210,7 +211,7 @@ fn worker(binary: &str) -> i32 {
     let mut provider = OfxProvider::new();
     provider.only = Some(PathBuf::from(binary));
     effect::set_gpu(provider.catalog.gpu());
-    let r = serve_io(&mut provider, input, output);
+    let r = wserve::serve_mapped(&mut provider, input, output);
     effect::shutdown();
     match r {
         Ok(()) => 0,
