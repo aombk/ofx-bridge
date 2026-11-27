@@ -18,7 +18,7 @@ const ASSUMED_SIZE: [f64; 2] = [1920.0, 1080.0];
 /// Bounds of sliders whose OFX range is unbounded (EffectCraft needs finite ones).
 const UNBOUNDED: f64 = 1e9;
 /// Most parameters an API 2 manifest may have.
-const MAX_PARAMS: usize = 1024;
+pub const MAX_PARAMS: usize = 1024;
 
 /// How EffectCraft hosts an OFX plug-in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,6 +63,11 @@ pub const RETIME_SPEED: &str = "retime_speed";
 pub const RETIME_OFFSET: &str = "retime_offset";
 /// A retimer's host-set parameter (`kOfxImageEffectRetimerParamName`).
 pub const RETIMER_PARAM: &str = "SourceTime";
+/// The one hidden parameter that keeps all of a plug-in's secret parameters (its own state), as
+/// a JSON object `{"<OFX name>": <value>, …}`.
+pub const SECRET_STATE: &str = "ofx_secret_state";
+/// The text parameter that says which parameters EffectCraft's limit left out.
+pub const NOT_SHOWN: &str = "ofx_not_shown";
 
 /// What one API 2 parameter stands for.
 #[derive(Clone, Debug, PartialEq)]
@@ -110,6 +115,12 @@ pub enum Slot {
     Button {
         ofx: String,
     },
+    /// All secret parameters, as one JSON object by OFX name ([`SECRET_STATE`]).
+    Secrets {
+        names: Vec<String>,
+    },
+    /// The note on parameters left out ([`NOT_SHOWN`]): no OFX value.
+    Note,
     /// An input clip, fed from the layer chosen.
     Layer {
         clip: String,
@@ -126,6 +137,9 @@ pub struct Described {
     pub slots: Vec<Slot>,
     /// OFX parameters and clips that EffectCraft can't show, for the logs and the README's table.
     pub hidden: Vec<String>,
+    /// Parameters left out because EffectCraft takes at most [`MAX_PARAMS`] (labels): the
+    /// plug-in keeps its own values for them.
+    pub dropped: Vec<String>,
 }
 
 /// An EffectCraft effect id for an OFX plug-in (`ofx.` + the identifier; another context than
@@ -228,6 +242,8 @@ pub fn manifest(info: &PluginInfo, context: Context, id: String) -> Described {
         params.push(PluginParam { id, name, group, kind });
         slots.push(slot);
     };
+    let mut secrets = serde_json::Map::new();
+    let mut secret_names = Vec::new();
 
     // Inputs first, as hosts show them: the transition's target, then extra clips.
     if context == Context::Transition {
@@ -262,11 +278,15 @@ pub fn manifest(info: &PluginInfo, context: Context, id: String) -> Described {
         if p.interact.is_some() {
             hidden.push(format!("{} (the control the plug-in draws for it; its value is shown)", p.label));
         }
-        // Secret parameters are the plug-in's own state: kept, as JSON in a hidden string.
+        // Secret parameters are the plug-in's own state: kept, all of them in one hidden
+        // parameter (a plug-in may have hundreds; EffectCraft takes at most MAX_PARAMS).
         if p.secret && !matches!(p.kind, ParamKind::Group { .. } | ParamKind::Page { .. } | ParamKind::PushButton | ParamKind::Parametric { .. }) {
-            if let Some(json) = default_json(&p.kind) {
-                let id = param_id(&ofx, &mut taken);
-                push(&mut params, &mut slots, id, p.label.clone(), group, PluginParamKind::Hidden { default: json }, Slot::Text { ofx, json: true });
+            if let Some(v) = default_value(&p.kind).and_then(|v| serde_json::to_value(v).ok()) {
+                // Its id stays taken, so the ids after it are the ones earlier versions of the
+                // helper gave (projects keep values by id).
+                let _ = param_id(&ofx, &mut taken);
+                secrets.insert(ofx.clone(), v);
+                secret_names.push(ofx);
             }
             continue;
         }
@@ -373,12 +393,15 @@ pub fn manifest(info: &PluginInfo, context: Context, id: String) -> Described {
             ParamKind::Unsupported { ofx_type } => hidden.push(format!("{} ({ofx_type})", p.label)),
         }
     }
-    // EffectCraft takes at most MAX_PARAMS: the first ones (inputs, then the plug-in's order)
-    // are shown, the others keep the plug-in's values
-    if params.len() > MAX_PARAMS {
-        let cut: Vec<String> = params.drain(MAX_PARAMS..).map(|p| p.name).collect();
-        slots.truncate(MAX_PARAMS);
-        hidden.push(format!("{} parameters past the first {MAX_PARAMS} ({}…)", cut.len(), cut.iter().take(5).cloned().collect::<Vec<_>>().join(", ")));
+    if !secret_names.is_empty() {
+        let id = param_id(SECRET_STATE, &mut taken);
+        let default = serde_json::Value::Object(secrets).to_string();
+        let name = "OpenFX plug-in state".to_string();
+        push(&mut params, &mut slots, id, name, String::new(), PluginParamKind::Hidden { default }, Slot::Secrets { names: secret_names });
+    }
+    let dropped = fit(&mut params, &mut slots, &mut taken);
+    if !dropped.is_empty() {
+        hidden.push(format!("{} parameters over EffectCraft's limit of {MAX_PARAMS} ({})", dropped.len(), some(&dropped, 20)));
     }
     let grouping = info.grouping.split('/').map(str::trim).find(|s| !s.is_empty()).unwrap_or("");
     let category = if grouping.is_empty() { "OpenFX".to_string() } else { format!("OpenFX: {grouping}") };
@@ -398,22 +421,93 @@ pub fn manifest(info: &PluginInfo, context: Context, id: String) -> Described {
         description: info.description.chars().take(4096).collect(),
         params,
     };
-    Described { manifest, slots, hidden }
+    Described { manifest, slots, hidden, dropped }
 }
 
-/// A secret parameter's default as JSON (`None`: nothing to keep).
-fn default_json(kind: &ParamKind) -> Option<String> {
-    let v = match kind {
+/// How much a parameter may be left out when there are too many: lowest first, `None` never.
+fn expendable(p: &PluginParam, slot: &Slot) -> Option<u8> {
+    match slot {
+        // inputs, a context's own controls and the plug-in's state
+        Slot::Layer { .. } | Slot::RetimeSpeed | Slot::RetimeOffset | Slot::Secrets { .. } | Slot::Note => None,
+        // nothing a user sees: custom parameters (hidden text)
+        _ if matches!(p.kind, PluginParamKind::Hidden { .. }) => Some(0),
+        // push buttons that only draw a line between sections
+        Slot::Button { ofx } if is_separator(ofx, &p.name) => Some(1),
+        _ => Some(2),
+    }
+}
+
+/// A push button used as a separator: named `sep…` (`sep_warp`, `sep2`, `separator`), or
+/// labelled without a letter or digit (`———`).
+fn is_separator(ofx: &str, label: &str) -> bool {
+    let lower = ofx.to_ascii_lowercase();
+    let named = lower.strip_prefix("sep").is_some_and(|rest| {
+        rest.is_empty() || rest.starts_with(['_', '-']) || rest.starts_with(|c: char| c.is_ascii_digit()) || rest.starts_with("arator")
+    });
+    let label = label.strip_suffix(" (toggle to press)").unwrap_or(label);
+    named || !label.chars().any(char::is_alphanumeric)
+}
+
+/// Keeps `params` within EffectCraft's [`MAX_PARAMS`]: leaves out the most expendable ones,
+/// last first (hidden ones, then separators, then the plug-in's last parameters), and says so
+/// in a text parameter at the top. Returns the labels left out.
+fn fit(params: &mut Vec<PluginParam>, slots: &mut Vec<Slot>, taken: &mut HashSet<String>) -> Vec<String> {
+    if params.len() <= MAX_PARAMS {
+        return Vec::new();
+    }
+    // one place for the note
+    let mut over = params.len() - (MAX_PARAMS - 1);
+    let mut out = vec![false; params.len()];
+    for level in 0..=2u8 {
+        for i in (0..params.len()).rev() {
+            if over == 0 {
+                break;
+            }
+            if !out[i] && expendable(&params[i], &slots[i]) == Some(level) {
+                out[i] = true;
+                over -= 1;
+            }
+        }
+    }
+    let mut dropped = Vec::new();
+    let (mut kept_params, mut kept_slots) = (Vec::with_capacity(MAX_PARAMS), Vec::with_capacity(MAX_PARAMS));
+    for ((p, s), gone) in params.drain(..).zip(slots.drain(..)).zip(out) {
+        if gone {
+            dropped.push(if p.group.is_empty() { p.name } else { format!("{}/{}", p.group, p.name) });
+        } else {
+            kept_params.push(p);
+            kept_slots.push(s);
+        }
+    }
+    let name = format!("⚠ {} parameters not shown (EffectCraft shows at most {MAX_PARAMS})", dropped.len());
+    let note = format!("The plug-in keeps its own values for these: {}", some(&dropped, 200));
+    let id = param_id(NOT_SHOWN, taken);
+    kept_params.insert(0, PluginParam { id, name, group: String::new(), kind: PluginParamKind::Text { default: note } });
+    kept_slots.insert(0, Slot::Note);
+    *params = kept_params;
+    *slots = kept_slots;
+    dropped
+}
+
+/// The first `n` of `names`, and how many more.
+pub fn some(names: &[String], n: usize) -> String {
+    let mut s = names.iter().take(n).cloned().collect::<Vec<_>>().join(", ");
+    if names.len() > n {
+        s.push_str(&format!(" … and {} more", names.len() - n));
+    }
+    s
+}
+
+/// A secret parameter's default (`None`: nothing to keep).
+fn default_value(kind: &ParamKind) -> Option<ParamValue> {
+    Some(match kind {
         ParamKind::Double { default, .. } | ParamKind::Colour { default, .. } => ParamValue::Double(default.clone()),
         ParamKind::Integer { default, .. } => ParamValue::Int(default.clone()),
         ParamKind::Boolean { default } => ParamValue::Bool(*default),
         ParamKind::Choice { default, .. } => ParamValue::Int(vec![*default]),
-        ParamKind::String { default, .. } | ParamKind::Custom { default, .. } => {
-            return Some(default.clone());
-        }
+        ParamKind::String { default, .. } | ParamKind::Custom { default, .. } => ParamValue::String(default.clone()),
         _ => return None,
-    };
-    serde_json::to_string(&v).ok()
+    })
 }
 
 /// What EffectCraft's values say besides the OFX values: buttons' states, chosen layers, the
@@ -492,6 +586,20 @@ pub fn values(d: &Described, flat: &[f64], texts: &[String], geo: &Geometry) -> 
             Slot::Button { ofx } => {
                 out.buttons.insert(ofx.clone(), first.is_some_and(|x| x != 0.0));
             }
+            Slot::Secrets { names } => {
+                // what the object holds for the plug-in's secret parameters (a value that
+                // doesn't parse is left out: the plug-in keeps its own)
+                if let Ok(serde_json::Value::Object(m)) = serde_json::from_str::<serde_json::Value>(text.unwrap_or("")) {
+                    for (k, v) in m {
+                        if names.contains(&k)
+                            && let Ok(v) = serde_json::from_value::<ParamValue>(v)
+                        {
+                            out.ofx.insert(k, v);
+                        }
+                    }
+                }
+            }
+            Slot::Note => {}
             Slot::Layer { clip } => {
                 if first.is_some_and(|x| x >= 0.0) {
                     out.layers.insert(clip.clone(), p.id.clone());
@@ -588,6 +696,76 @@ mod tests {
         assert_eq!(v.ofx.get("bad name!"), Some(&ParamValue::Int(vec![7])));
         assert_eq!(v.buttons.get("go"), Some(&true));
         assert!(v.layers.is_empty(), "no layer chosen");
+    }
+
+    fn secret(name: &str, kind: ParamKind) -> ParamInfo {
+        ParamInfo { secret: true, ..param(name, kind) }
+    }
+
+    #[test]
+    fn secret_parameters_are_one_hidden_json_object_and_other_ids_stay() {
+        let i = info(vec![
+            secret("a", ParamKind::Boolean { default: true }),
+            param("a_2", ParamKind::Boolean { default: false }),
+            secret("note", ParamKind::String { default: "x".into(), mode: "OfxParamStringIsSingleLine".into(), file_exists: false }),
+            secret("n", ParamKind::Integer { dim: 1, default: vec![3], min: vec![], max: vec![], display_min: vec![], display_max: vec![] }),
+            secret("c_d", ParamKind::Boolean { default: false }),
+            param("c d", ParamKind::Boolean { default: false }),
+        ]);
+        let d = manifest(&i, Context::Effect, effect_id(&i, Context::Effect, false));
+        assert_eq!(d.manifest.validate(), Ok(()));
+        let ids: Vec<&str> = d.manifest.params.iter().map(|p| p.id.as_str()).collect();
+        // `c d` is `c_d_2` as before: the secret `c_d` still takes `c_d`
+        assert_eq!(ids, ["clip_Matte", "a_2", "c_d_2", SECRET_STATE]);
+        let PluginParamKind::Hidden { default } = &d.manifest.params[3].kind else { panic!("hidden") };
+        let geo = Geometry { width: 4, height: 4, origin: [0.0; 2], scale: 1.0, layer: [4.0, 4.0] };
+        let v = values(&d, &[-1.0, 0.0, 0.0], std::slice::from_ref(default), &geo);
+        assert_eq!(v.ofx.get("a"), Some(&ParamValue::Bool(true)));
+        assert_eq!(v.ofx.get("note"), Some(&ParamValue::String("x".into())));
+        assert_eq!(v.ofx.get("n"), Some(&ParamValue::Int(vec![3])));
+        // set by a script: only the secret parameters' names count, bad values are left out
+        let v = values(&d, &[-1.0, 0.0, 0.0], &[r#"{"a": false, "a_2": true, "n": {"x": 1}}"#.into()], &geo);
+        assert_eq!(v.ofx.get("a"), Some(&ParamValue::Bool(false)));
+        assert_eq!(v.ofx.get("a_2"), Some(&ParamValue::Bool(false)), "not a secret: its checkbox says");
+        assert!(!v.ofx.contains_key("n"));
+    }
+
+    #[test]
+    fn too_many_parameters_leave_out_hidden_ones_and_separators_first_and_say_so() {
+        let mut ps = vec![param("sep_top", ParamKind::PushButton)];
+        for n in 0..1100 {
+            ps.push(secret(&format!("s{n}"), ParamKind::Boolean { default: false }));
+        }
+        ps.push(param("blob", ParamKind::Custom { default: "{}".into(), interpolates: false }));
+        for n in 0..(MAX_PARAMS + 1) {
+            ps.push(param(&format!("v{n}"), ParamKind::Boolean { default: false }));
+        }
+        let i = info(ps);
+        let d = manifest(&i, Context::Effect, effect_id(&i, Context::Effect, false));
+        assert_eq!(d.manifest.validate(), Ok(()));
+        assert_eq!(d.manifest.params.len(), MAX_PARAMS);
+        let has = |id: &str| d.manifest.params.iter().any(|p| p.id == id);
+        // inputs and the plug-in's state stay; the custom one goes, then the separator, then the last
+        assert!(has("clip_Matte") && has(SECRET_STATE) && has("v0") && has(NOT_SHOWN));
+        assert!(!has("blob") && !has("sep_top"));
+        // the input, the separator, the custom one, 1025 others and the state, with the note:
+        // 1030 → 1024 (sep_top, blob and the last four go)
+        assert_eq!(d.dropped.len(), 6, "{:?}", d.dropped);
+        assert!(!has("v1024") && !has("v1021") && has("v1020"));
+        assert_eq!(d.manifest.params[0].id, NOT_SHOWN);
+        assert!(d.manifest.params[0].name.starts_with("⚠ 6 parameters not shown"));
+        assert_eq!(d.slots[0], Slot::Note);
+        assert_eq!(d.manifest.params.len(), d.slots.len());
+    }
+
+    #[test]
+    fn separators() {
+        assert!(is_separator("sep_warp", "Warp"));
+        assert!(is_separator("sep2", "x"));
+        assert!(is_separator("line", "——— (toggle to press)"));
+        assert!(!is_separator("seed", "Seed"));
+        assert!(!is_separator("sepia", "Sepia"));
+        assert!(!is_separator("rnd", "rnd (toggle to press)"));
     }
 
     #[test]
