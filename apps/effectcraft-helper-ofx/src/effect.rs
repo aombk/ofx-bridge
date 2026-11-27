@@ -9,7 +9,7 @@
 //! nested render to another worker, never back into this busy one.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use effectcraft_effects::plugin::{EffectPlugin, PluginFrame, PluginHost, PluginImage, PluginManifest, PluginParams};
 use ofx_core::{Frame, Frontend, Host};
@@ -18,6 +18,7 @@ use ofx_protocol::{
 };
 
 use crate::colour::{self, Encoding};
+use crate::mode;
 use crate::params::{self, Context, Described, RETIMER_PARAM, Values};
 use crate::pixels::{self, Geometry};
 
@@ -50,8 +51,11 @@ struct Inst {
     /// The values last sent: only changes are sent, so what a plug-in sets itself (in reaction
     /// to an edit, from a button) stays until the user changes that parameter.
     sent: BTreeMap<String, ParamValue>,
-    /// Each button's checkbox at the last render.
+    /// Each button's checkbox at the last render (a checkbox not seen yet was off: a button
+    /// toggled before the first render presses at the first render).
     buttons: BTreeMap<String, bool>,
+    /// The OFX time it rendered last.
+    last_time: Option<f64>,
     /// Where it rendered last (`Some(None)`: the CPU), to say when that changes.
     rendered_on: Option<Option<GpuApi>>,
 }
@@ -70,6 +74,9 @@ thread_local! {
     /// plug-ins often post them once, so later failures quote them again (EffectCraft shows the
     /// last render's error).
     static LAST_NOTES: RefCell<HashMap<u64, String>> = RefCell::new(HashMap::new());
+    /// The messages logged already: a plug-in posting one every frame is logged once (then at
+    /// debug level).
+    static LOGGED: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
 }
 
 /// Runs `f` on the bridge; an error when it is busy (a render nested in one of this helper's).
@@ -150,8 +157,13 @@ impl Bridge {
         let frame_rate = fps.or(old.as_ref().map(|o| o.project.frame_rate)).unwrap_or(DEFAULT_FPS);
         let project = ProjectInfo { width, height, pixel_aspect: 1.0, frame_rate, duration: duration.unwrap_or(DEFAULT_DURATION) };
         let (ofx, _) = host.create_instance(&def.info.identifier, &def.info.context, project.clone(), colour::instance(&def.info))?;
-        self.instances
-            .insert(key, Inst { ofx, effect: def.described.manifest.id.clone(), project, sent: BTreeMap::new(), buttons: BTreeMap::new(), rendered_on: None });
+        // A new OFX instance starts from the plug-in's defaults (all values are sent again), but
+        // the buttons' checkboxes were seen already: changing the layer's size presses nothing.
+        let buttons = old.map(|o| o.buttons).unwrap_or_default();
+        self.instances.insert(
+            key,
+            Inst { ofx, effect: def.described.manifest.id.clone(), project, sent: BTreeMap::new(), buttons, last_time: None, rendered_on: None },
+        );
         Ok(ofx)
     }
 }
@@ -260,13 +272,15 @@ impl OfxEffect {
 
         // 1. The instance, what changed, the frames it will read and the colourspaces it wants.
         let style = colour::instance(&def.info).map(|c| c.style);
-        let (instance, send, presses, times, encodings) = with_bridge(|b| {
+        let (instance, send, prev, last_time, presses, times, encodings) = with_bridge(|b| {
             let instance = b.instance(def, key, geo.layer, Some(fps), range.map(|r| (r.1 - r.0) * fps))?;
             let inst = b.instances.get_mut(&key).ok_or("instance missing")?;
             let send: BTreeMap<String, ParamValue> =
                 vals.ofx.iter().filter(|(k, v)| inst.sent.get(*k) != Some(*v)).map(|(k, v)| (k.clone(), v.clone())).collect();
-            let presses: Vec<String> =
-                vals.buttons.iter().filter(|(name, on)| inst.buttons.get(*name).is_some_and(|was| was != *on)).map(|(name, _)| name.clone()).collect();
+            // what was sent for them before (EffectCraft's values at the last render)
+            let prev: BTreeMap<String, ParamValue> = send.keys().filter_map(|k| Some((k.clone(), inst.sent.get(k)?.clone()))).collect();
+            let last_time = inst.last_time;
+            let presses = presses(&inst.buttons, &vals.buttons);
             inst.buttons = vals.buttons.clone();
             let temporal = def.info.temporal_clip_access || def.info.clips.iter().any(|c| c.temporal_access);
             let main = self.main_clip();
@@ -291,8 +305,21 @@ impl OfxEffect {
                     }
                 }
             }
-            Ok((instance, send, presses, times, encodings))
+            Ok((instance, send, prev, last_time, presses, times, encodings))
         })?;
+        // Values that changed only because time moved (keyframes, expressions): EffectCraft's
+        // value at the last render's time is still the one sent then. The plug-in hears of them
+        // as time changes, not as edits.
+        let time_changed = match last_time {
+            Some(last) if (last - now).abs() > 1e-6 && !prev.is_empty() => match host.params_at(last / fps) {
+                Some((flat, texts)) => {
+                    let then = params::values(&def.described, &flat, &texts, &geo).ofx;
+                    timed(&send, &prev, &then)
+                }
+                None => Vec::new(),
+            },
+            _ => Vec::new(),
+        };
         let enc = |clip: &str| encodings.get(clip).copied().unwrap_or(working);
 
         // 2. The images, asked for while the host is free.
@@ -348,7 +375,7 @@ impl OfxEffect {
                 let h = b.host();
                 def.info.pick_gpu(&h.gpu_apis())
             };
-            let req = RenderRequest {
+            let mut req = RenderRequest {
                 instance,
                 time: now,
                 render_scale: scale,
@@ -362,14 +389,21 @@ impl OfxEffect {
                 pixel_aspect: 1.0,
                 colour: render_colour,
                 input_time: source_time.map(f64::floor),
+                status: Some(mode::status(mode::current(), geo.scale, now, last_time)),
+                time_changed: time_changed.clone(),
             };
             let mut ask = Ask { host, def, geo, fps, layers: &vals.layers, encodings: &encodings, working };
             let h = b.host();
             let rendered = ofx_core::with_frontend(&mut ask, || {
                 ofx_core::suites::begin_request(false);
                 for name in &presses {
-                    match h.press_button(instance, name, now, scale, &send, &BTreeMap::new()) {
-                        Ok(_) => log::info!("{}: pressed {name}", def.described.manifest.name),
+                    match h.press_button_at(instance, name, now, scale, &send, &BTreeMap::new(), &time_changed) {
+                        Ok(_) => {
+                            log::info!("{}: pressed {name}", def.described.manifest.name);
+                            // the press set EffectCraft's values: sent again with the render,
+                            // they would undo what the button set (`All clips → Render`)
+                            req.params.clear();
+                        }
                         Err(e) => {
                             log::warn!("{}: pressing {name}: {e}", def.described.manifest.name)
                         }
@@ -383,6 +417,7 @@ impl OfxEffect {
             let persistent = h.persistent(instance);
             if let Some(inst) = b.instances.get_mut(&key) {
                 inst.sent.extend(send);
+                inst.last_time = Some(now);
                 if let Ok((done, _)) = &rendered
                     && inst.rendered_on != Some(done.gpu)
                 {
@@ -395,7 +430,7 @@ impl OfxEffect {
         })?;
         let messages = ofx_core::suites::take_messages();
         for m in &messages {
-            log::info!("{}: {:?}: {}", def.described.manifest.name, m.kind, m.text);
+            log_message(&def.described.manifest.name, m);
         }
         let (rendered, persistent) = result;
         let done = rendered.map_err(|e| {
@@ -438,6 +473,35 @@ impl OfxEffect {
         );
         Ok(())
     }
+}
+
+/// The buttons whose checkbox changed since the last render (`was`; one not seen yet was off).
+fn presses(was: &BTreeMap<String, bool>, now: &BTreeMap<String, bool>) -> Vec<String> {
+    now.iter().filter(|(name, on)| was.get(*name).copied().unwrap_or(false) != **on).map(|(name, _)| name.clone()).collect()
+}
+
+/// Of the values to send, those that moved with time: EffectCraft's value at the last render's
+/// time (`then`) is still the one sent then (`prev`), so nobody edited them.
+fn timed(send: &BTreeMap<String, ParamValue>, prev: &BTreeMap<String, ParamValue>, then: &BTreeMap<String, ParamValue>) -> Vec<String> {
+    send.keys().filter(|k| prev.get(*k).is_some_and(|p| then.get(*k) == Some(p))).cloned().collect()
+}
+
+/// A plug-in's message in the log: errors and warnings as warnings, each text once (again at
+/// debug level: plug-ins may post one every frame).
+fn log_message(effect: &str, m: &ofx_protocol::PluginMessage) {
+    let first = LOGGED.with(|l| {
+        let mut l = l.borrow_mut();
+        if l.len() > 4096 {
+            l.clear();
+        }
+        l.insert(format!("{effect}\u{1f}{}", m.text))
+    });
+    let level = match (first, m.kind) {
+        (false, _) => log::Level::Debug,
+        (true, MessageKind::Error | MessageKind::Fatal | MessageKind::Warning) => log::Level::Warn,
+        (true, _) => log::Level::Info,
+    };
+    log::log!(level, "{effect}: {:?}: {}", m.kind, m.text);
 }
 
 impl EffectPlugin for OfxEffect {
@@ -508,6 +572,26 @@ impl EffectPlugin for OfxEffect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn buttons_press_on_each_change_and_at_the_first_render_when_on() {
+        let on = |v: bool| BTreeMap::from([("go".to_string(), v)]);
+        assert!(presses(&BTreeMap::new(), &on(false)).is_empty());
+        assert_eq!(presses(&BTreeMap::new(), &on(true)), vec!["go".to_string()], "toggled (or saved on) before the first render");
+        assert_eq!(presses(&on(true), &on(false)), vec!["go".to_string()]);
+        assert!(presses(&on(true), &on(true)).is_empty());
+    }
+
+    #[test]
+    fn values_that_moved_with_time_are_told_apart_from_edits() {
+        let d = |x: f64| ParamValue::Double(vec![x]);
+        let send = BTreeMap::from([("anim".to_string(), d(2.0)), ("edited".to_string(), d(5.0)), ("new".to_string(), d(1.0))]);
+        let prev = BTreeMap::from([("anim".to_string(), d(1.0)), ("edited".to_string(), d(4.0))]);
+        // at the last render's time: `anim` is as sent then (its keyframes moved it), `edited`
+        // isn't any more (an edit), `new` was never sent
+        let then = BTreeMap::from([("anim".to_string(), d(1.0)), ("edited".to_string(), d(5.0)), ("new".to_string(), d(1.0))]);
+        assert_eq!(timed(&send, &prev, &then), vec!["anim".to_string()]);
+    }
 
     #[test]
     fn other_frames_are_the_nearest_ones_asked_for() {

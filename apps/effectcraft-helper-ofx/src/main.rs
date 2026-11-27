@@ -16,6 +16,7 @@
 mod catalog;
 mod colour;
 mod effect;
+mod mode;
 mod params;
 mod pixels;
 mod router;
@@ -32,14 +33,43 @@ use crate::catalog::{Catalog, Description};
 use crate::effect::{EffectDef, OfxEffect};
 use crate::params::Context;
 
+/// The log: stderr, which EffectCraft writes to its own log (at its info level: the desktop
+/// app's session log shows it, `effectcraft-cli` only with `RUST_LOG=info`), and warnings and
+/// errors also to `ofx-helper.log` in the helper's state folder, which is always written.
 struct StderrLog;
+
+/// The warnings file, opened at the first warning (`None` inside: no state folder).
+static WARNINGS: std::sync::Mutex<Option<Option<std::fs::File>>> = std::sync::Mutex::new(None);
+/// The warnings file is started again past this size.
+const WARNINGS_MAX: u64 = 4 << 20;
+
+fn warnings_file() -> Option<std::fs::File> {
+    let dir = std::env::var_os("EFFECTCRAFT_HELPER_STATE_DIR").map(PathBuf::from).filter(|p| !p.as_os_str().is_empty())?;
+    let path = dir.join("ofx-helper.log");
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > WARNINGS_MAX) {
+        let _ = std::fs::rename(&path, dir.join("ofx-helper.1.log"));
+    }
+    std::fs::OpenOptions::new().create(true).append(true).open(path).ok()
+}
 
 impl log::Log for StderrLog {
     fn enabled(&self, m: &log::Metadata<'_>) -> bool {
         m.level() <= log::max_level()
     }
     fn log(&self, r: &log::Record<'_>) {
+        if !self.enabled(r.metadata()) {
+            return;
+        }
         eprintln!("[ofx-helper {}] {}", r.level(), r.args());
+        if r.level() <= log::Level::Warn
+            && let Ok(mut w) = WARNINGS.lock()
+        {
+            use std::io::Write;
+            let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            if let Some(f) = w.get_or_insert_with(warnings_file) {
+                let _ = writeln!(f, "{secs} [{}] {} {}", std::process::id(), r.level(), r.args());
+            }
+        }
     }
     fn flush(&self) {}
 }
@@ -96,6 +126,15 @@ impl OfxProvider {
                 }
                 if !described.hidden.is_empty() {
                     log::debug!("{id}: not shown: {}", described.hidden.join(", "));
+                }
+                // said where people look: the scan's errors (the effect has a ⚠ note too)
+                if !described.dropped.is_empty() {
+                    errors.push(format!(
+                        "{id}: {} parameters not shown, over EffectCraft's limit of {} (the plug-in keeps its own values): {}",
+                        described.dropped.len(),
+                        params::MAX_PARAMS,
+                        params::some(&described.dropped, 20)
+                    ));
                 }
                 let def = Arc::new(EffectDef { binary: binary.clone(), info: info.clone(), context, described, main: context.main_clip(info) });
                 self.effects.insert(id.clone(), def.clone());

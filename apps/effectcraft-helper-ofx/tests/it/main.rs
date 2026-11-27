@@ -677,3 +677,84 @@ fn protocol_a_hung_plugin_is_stopped_before_effectcraft_gives_up_on_the_helper()
     assert!(status.success(), "{status}");
     let _ = std::fs::remove_file(&frames);
 }
+
+/// WorkerTest with `report` on: what it was told (status flags, `gain` changes heard as edits,
+/// as time changes, `bump` presses).
+fn report(px: &[[f32; 4]]) -> [f32; 4] {
+    px[0]
+}
+
+#[test]
+fn edits_time_changes_buttons_and_the_render_status_reach_the_plugin() {
+    let at = |_: f64| grey(0.25);
+    let p = effect(WORKER_TEST);
+    // EffectCraft's gain: 1.5 at layer time 1, 4 at layer time 2 (an edit at 2 after the render)
+    let gain_at = |t: f64| {
+        let g = if (t - 1.0).abs() < 1e-6 { 1.5 } else { 4.0 };
+        Some(values(p.as_ref(), 11.0, 6.0, &[("gain", &[g]), ("report", &[1.0])], &[]))
+    };
+    let mut r = Render::new(WORKER_TEST, &at);
+    r.w = 11;
+    r.params_at = Some(&gain_at);
+    r.set = &[("gain", &[1.0]), ("report", &[1.0])];
+    let first = report(&r.run().expect("render").2);
+    // interactive (helpers started by anything but effectcraft-cli), full resolution: no draft
+    assert_eq!(first[0], 1.0, "{first:?}");
+    // an edit at the same time
+    r.set = &[("gain", &[1.5]), ("report", &[1.0])];
+    let edited = report(&r.run().expect("render").2);
+    assert_eq!((edited[1] - first[1], edited[2] - first[2]), (1.0, 0.0), "{edited:?} after {first:?}");
+    // the next second: the gain moved with its keyframes (it is still 1.5 at time 1): a time change
+    r.time = 2.0;
+    r.set = &[("gain", &[3.0]), ("report", &[1.0])];
+    let moved = report(&r.run().expect("render").2);
+    assert_eq!((moved[1] - edited[1], moved[2] - edited[2]), (0.0, 1.0), "{moved:?} after {edited:?}");
+    // the same frame rendered again, unchanged: nothing heard
+    let again = report(&r.run().expect("render").2);
+    assert_eq!((again[1], again[2]), (moved[1], moved[2]));
+    // time moves and EffectCraft's value at the last time changed meanwhile (4, not the 3 sent): an edit
+    r.time = 3.0;
+    r.set = &[("gain", &[5.0]), ("report", &[1.0])];
+    let both = report(&r.run().expect("render").2);
+    assert_eq!((both[1] - again[1], both[2] - again[2]), (1.0, 0.0), "{both:?} after {again:?}");
+    // a button on at an instance's first render presses it (toggled before, or saved on)
+    let mut b = Render::new(WORKER_TEST, &at);
+    b.w = 13;
+    b.set = &[("report", &[1.0]), ("bump", &[1.0])];
+    let pressed = report(&b.run().expect("render").2);
+    assert_eq!(pressed[3] - both[3], 1.0, "{pressed:?} after {both:?}");
+    let still = report(&b.run().expect("render").2);
+    assert_eq!(still[3], pressed[3], "no change, no press");
+}
+
+#[test]
+fn protocol_final_renders_are_not_interactive_and_frames_in_a_row_are_sequential() {
+    let (w, h) = (4u32, 2u32);
+    let frames = std::env::temp_dir().join(format!("ofx-bridge-frames-final-{}", std::process::id()));
+    let px: Vec<[f32; 4]> = vec![[0.5, 0.5, 0.5, 1.0]; (w * h) as usize];
+    std::fs::write(&frames, bytemuck::cast_slice::<[f32; 4], u8>(&px)).expect("frames file");
+    let mut raw = Raw::start_with("final", Some("cpu"), &[("EFFECTCRAFT_OFX_RENDER_MODE", "final")]);
+    raw.send(serde_json::json!({"op": "hello", "version": 1, "frames": frames.clone()}));
+    assert_eq!(raw.reply()["op"], "hello");
+    raw.send(serde_json::json!({"op": "describe"}));
+    let d = raw.reply();
+    let m = d["effects"].as_array().and_then(|e| e.iter().find(|e| e["manifest"]["id"] == WORKER_TEST)).expect("effect")["manifest"].clone();
+    let (flat, texts) = json_values(&m, f64::from(w), f64::from(h), &[("report", 1.0)]);
+    let frame = serde_json::json!({"offset": 0, "width": w, "height": h, "origin": [0, 0], "scale": 1});
+    let mut said = Vec::new();
+    // frames 25, 26 (in a row), then 30
+    for t in [1.0, 1.04, 1.2] {
+        std::fs::write(&frames, bytemuck::cast_slice::<[f32; 4], u8>(&px)).expect("frames file");
+        raw.send(serde_json::json!({"op": "render", "effect": m["id"], "instance": 1, "time": t, "frame": frame, "layer_size": [w, h],
+            "flat": flat, "texts": texts, "frame_rate": 25, "frame_range": null}));
+        let r = raw.reply();
+        assert_eq!(r["op"], "done", "{r}");
+        let out = std::fs::read(&frames).expect("frames file");
+        said.push(bytemuck::from_bytes::<[f32; 4]>(&out[..16])[0]);
+    }
+    assert_eq!(said, [0.0, 4.0, 0.0], "not interactive; sequential for the frame after the last");
+    assert!(raw.log_has("renders are final").is_some());
+    raw.send(serde_json::json!({"op": "shutdown"}));
+    let _ = raw.child.wait();
+    let _ = std::fs::remove_file(&frames);
+}

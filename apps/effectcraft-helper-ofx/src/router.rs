@@ -27,6 +27,11 @@ use effectcraft_helper_host::protocol::{MAGIC, MAX_LINE, PROTOCOL_VERSION, Remot
 use effectcraft_helper_host::serve::Provider;
 
 use crate::OfxProvider;
+use crate::mode::{self, Mode};
+
+/// Interactive or final renders, decided when EffectCraft starts the router ([`mode::decide`]);
+/// workers are told in [`mode::VAR`].
+static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
 
 /// The argument a worker is started with, followed by its binary.
 pub const WORKER_ARG: &str = "--ofx-worker";
@@ -97,6 +102,9 @@ impl Worker {
         let exe = std::env::current_exe().map_err(|e| format!("can't find this program: {e}"))?;
         let mut cmd = Command::new(exe);
         cmd.arg(WORKER_ARG).arg(binary).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        if let Some(m) = MODE.get() {
+            cmd.env(mode::VAR, m.name());
+        }
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -387,6 +395,9 @@ struct Router<R: BufRead, W: Write> {
 
 /// Serves EffectCraft on stdin / stdout until it says `shutdown` or closes the pipe.
 pub fn run() -> i32 {
+    let (m, why) = mode::decide(std::env::var(mode::VAR).ok().as_deref(), ofx_core::stdio::parent_program().as_deref());
+    log::info!("plug-ins are told renders are {} ({why})", m.name());
+    let _ = MODE.set(m);
     if let Err(e) = ofx_core::stdio::contain_children() {
         log::warn!("workers may outlive the helper if it is killed: {e}");
     }
