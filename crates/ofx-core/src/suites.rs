@@ -84,8 +84,14 @@ fn record_key_op(op: KeyOp) {
 
 pub fn post_message(kind: MessageKind, text: &str) {
     let m = PluginMessage::new(kind, text);
-    log::info!("plug-in {:?}: {}", m.kind, m.text);
-    if kind == MessageKind::Log || m.text.is_empty() {
+    // Plug-ins may post the same message every frame: the front-end logs what it takes
+    // (`take_messages`) its own way.
+    if kind == MessageKind::Log {
+        log::info!("plug-in log: {}", m.text);
+        return;
+    }
+    log::debug!("plug-in {:?}: {}", m.kind, m.text);
+    if m.text.is_empty() {
         return;
     }
     let mut all = lock(&MESSAGES);
@@ -854,7 +860,7 @@ unsafe extern "C" fn set_persistent_message(h: *mut c_void, kind: *const c_char,
     let (kind, text) = unsafe { (MessageKind::from_ofx(&message_str(kind)), format_message(format, &mut args)) };
     guard(|| {
         let m = PluginMessage::new(kind, &text);
-        log::info!("plug-in persistent {:?}: {}", m.kind, m.text);
+        log::debug!("plug-in persistent {:?}: {}", m.kind, m.text);
         if Effect::from_handle(h).is_none() {
             return kOfxStatErrBadHandle;
         }

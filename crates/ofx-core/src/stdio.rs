@@ -123,3 +123,55 @@ pub fn die_with_parent() {
         libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
     }
 }
+
+/// The file name of the program that started this process (`effectcraft-cli.exe`), when the
+/// system says (Windows, Linux).
+#[cfg(windows)]
+pub fn parent_program() -> Option<String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS};
+    let me = std::process::id();
+    // SAFETY: a process snapshot is walked with an entry whose `dwSize` is set, as the API asks;
+    // the handle is closed on every path.
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+            return None;
+        }
+        let mut e = PROCESSENTRY32W { dwSize: u32::try_from(std::mem::size_of::<PROCESSENTRY32W>()).unwrap_or(0), ..Default::default() };
+        let mut entries = Vec::new();
+        let mut more = Process32FirstW(snap, &mut e) != 0;
+        while more {
+            let n = e.szExeFile.iter().position(|c| *c == 0).unwrap_or(e.szExeFile.len());
+            entries.push((e.th32ProcessID, e.th32ParentProcessID, String::from_utf16_lossy(&e.szExeFile[..n])));
+            more = Process32NextW(snap, &mut e) != 0;
+        }
+        CloseHandle(snap);
+        let parent = entries.iter().find(|(pid, _, _)| *pid == me)?.1;
+        entries.into_iter().find(|(pid, _, _)| *pid == parent).map(|(_, _, name)| name)
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn parent_program() -> Option<String> {
+    let parent = std::os::unix::process::parent_id();
+    let exe = std::fs::read_link(format!("/proc/{parent}/exe")).ok()?;
+    Some(exe.file_name()?.to_string_lossy().into_owned())
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn parent_program() -> Option<String> {
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_parent_program_is_found() {
+        // the test harness was started by cargo (or a shell, or an IDE): something with a name
+        if cfg!(any(windows, target_os = "linux")) {
+            let name = super::parent_program().expect("parent program");
+            assert!(!name.is_empty());
+        }
+    }
+}

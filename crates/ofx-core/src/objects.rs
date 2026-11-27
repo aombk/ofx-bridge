@@ -532,10 +532,11 @@ impl Clip {
 
     /// The image nearest `time`: the render time's, or one of the other frames sent.
     pub fn image_at(&self, time: f64) -> Option<ClipImage> {
-        let current = (*lock(&self.image))?;
-        let now = *lock(&self.time);
         let others = lock(&self.others);
         let best = others.iter().min_by(|a, b| (a.0 - time).abs().total_cmp(&(b.0 - time).abs()));
+        // outside a render (a button pressed) only the frames fetched on demand
+        let Some(current) = *lock(&self.image) else { return best.map(|(_, img)| *img) };
+        let now = *lock(&self.time);
         Some(match best {
             Some((t, img)) if (t - time).abs() < (now - time).abs() => *img,
             _ => current,

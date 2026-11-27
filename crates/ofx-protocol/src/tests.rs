@@ -25,6 +25,8 @@ fn messages_round_trip_with_blobs() {
             output: vec!["OfxColourspace_Source".into()],
         }),
         input_time: Some(5.5),
+        status: Some(RenderStatus { interactive: false, sequential: true, draft: false }),
+        time_changed: vec!["gain".into()],
     });
     let pixels = vec![3u8; 128];
     let msg = round_trip(&req, &[&pixels, &[], &pixels]);
@@ -32,8 +34,13 @@ fn messages_round_trip_with_blobs() {
     assert_eq!(msg.blobs, vec![pixels.clone(), Vec::new(), pixels]);
     // a render whose inputs are at its own time doesn't say so
     let Request::Render(r) = req else { unreachable!() };
-    let json = serde_json::to_string(&RenderRequest { input_time: None, ..r }).unwrap();
+    let json = serde_json::to_string(&RenderRequest { input_time: None, status: None, time_changed: vec![], ..r }).unwrap();
     assert!(!json.contains("inputTime"), "{json}");
+    // nor a render that knows nothing of its status or of time changes (FilmCraft's renders)
+    assert!(!json.contains("status") && !json.contains("timeChanged"), "{json}");
+    let r: RenderRequest = serde_json::from_str(&json).unwrap();
+    assert_eq!((r.status, r.time_changed.len()), (None, 0));
+    assert_eq!(RenderStatus::default(), RenderStatus { interactive: true, sequential: false, draft: false });
 }
 
 #[test]

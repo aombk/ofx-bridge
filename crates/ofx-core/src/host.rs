@@ -741,6 +741,21 @@ impl Host {
         values: &BTreeMap<String, ParamValue>,
         keys: &BTreeMap<String, Vec<f64>>,
     ) -> Result<Changes, String> {
+        self.press_button_at(id, param, time, scale, values, keys, &[])
+    }
+
+    /// [`Host::press_button`], where the values named in `time_changed` moved with time (their
+    /// animation) rather than by an edit: the plug-in hears of them with `kOfxChangeTime`.
+    pub fn press_button_at(
+        &mut self,
+        id: u64,
+        param: &str,
+        time: f64,
+        scale: [f64; 2],
+        values: &BTreeMap<String, ParamValue>,
+        keys: &BTreeMap<String, Vec<f64>>,
+        time_changed: &[String],
+    ) -> Result<Changes, String> {
         let inst = self.instances.get(&id).ok_or("no such instance")?;
         let plugin = self.plugins.get(&inst.plugin).ok_or("instance without plug-in")?;
         if !lock(&inst.effect.params.params).iter().any(|p| p.name == param) {
@@ -751,11 +766,37 @@ impl Host {
         let changed = set_params(&inst.effect, values);
         set_keys(&inst.effect, keys, self.any_time);
         // FilmCraft's own edits first, so the plug-in reacts to the button with current values.
-        instance_changed(plugin.entry, &inst.effect, &changed, time, scale, USER_EDITED);
+        let (timed, edited): (Vec<String>, Vec<String>) = changed.into_iter().partition(|n| time_changed.contains(n));
+        instance_changed(plugin.entry, &inst.effect, &edited, time, scale, USER_EDITED);
+        instance_changed(plugin.entry, &inst.effect, &timed, time, scale, TIME_CHANGED);
         let before = param_snapshot(&inst.effect);
         suites::record_key_ops();
         *lock(&suites::DIALOGS) = Some(Vec::new());
-        instance_changed(plugin.entry, &inst.effect, &[param.to_string()], time, scale, USER_EDITED);
+        // A plug-in may read its inputs when a button is pressed (a palette taken from the
+        // frame): frames come from the app on demand, in host memory at the plug-in's depth.
+        let depth = plugin.depth;
+        let par = inst.pixel_aspect.get();
+        let mut held: Vec<Vec<u8>> = Vec::new();
+        let mut fetch = |clip: &str, t: f64| -> Option<ClipImage> {
+            if held.len() >= MAX_OTHER_FRAMES {
+                return None;
+            }
+            let crate::frontend::Frame::Pixels { bounds, pixels } = crate::frontend::ask_frame(clip, t)? else { return None };
+            let desc = ImageDesc::packed(bounds, ImageMemory::Blob { index: 0 });
+            let row = usize::try_from(desc.row_bytes).ok()?;
+            let (bytes, row_bytes) = depth::prepare(&pixels, row, bounds, bounds, depth, false).ok()?;
+            held.push(bytes);
+            let data = held.last()?.as_ptr() as usize;
+            Some(ClipImage { data, bounds, rod: bounds, row_bytes: i32::try_from(row_bytes).ok()?, render_scale: scale, depth, alpha: false, pixel_aspect: par })
+        };
+        for c in lock(&inst.effect.clips).iter() {
+            *lock(&c.time) = time;
+        }
+        suites::with_fetcher(&mut fetch, || instance_changed(plugin.entry, &inst.effect, &[param.to_string()], time, scale, USER_EDITED));
+        suites::release_all_images();
+        for c in lock(&inst.effect.clips).iter() {
+            lock(&c.others).clear();
+        }
         let dialogs = lock(&suites::DIALOGS).take().unwrap_or_default();
         for user_data in dialogs {
             // SAFETY: `entry` is the plug-in's mainEntry; the dialog action takes the effect and the
@@ -930,7 +971,10 @@ impl Host {
         // The host moves a transition (its progress) and a retimer (its source time) along as
         // time passes: not user edits.
         let moved = host_param(&inst.plugin.1);
-        let (timed, edited): (Vec<String>, Vec<String>) = changed.into_iter().partition(|n| req.keys.contains_key(n) || moved == Some(n.as_str()));
+        // The app may also say which values moved with time (`time_changed`: it has no keyframe
+        // times to send).
+        let (timed, edited): (Vec<String>, Vec<String>) =
+            changed.into_iter().partition(|n| req.keys.contains_key(n) || moved == Some(n.as_str()) || req.time_changed.contains(n));
         let before = param_snapshot(&inst.effect);
         suites::record_key_ops();
         instance_changed(plugin.entry, &inst.effect, &edited, req.time, req.render_scale, USER_EDITED);
@@ -1558,13 +1602,15 @@ fn render_actions(
         }
     }
 
+    // What kind of render it is: the app's word, else an interactive one (a viewer).
+    let render_status = req.status.unwrap_or_default();
     let seq = PropertySet::new();
     seq.set_doubles("OfxImageEffectPropFrameRange", &[req.time, req.time]);
     seq.set_double("OfxImageEffectPropFrameStep", 1.0);
-    seq.set_int("OfxPropIsInteractive", 1);
+    seq.set_int("OfxPropIsInteractive", i32::from(render_status.interactive));
     seq.set_doubles("OfxImageEffectPropRenderScale", &req.render_scale);
-    seq.set_int("OfxImageEffectPropSequentialRenderStatus", 0);
-    seq.set_int("OfxImageEffectPropInteractiveRenderStatus", 1);
+    seq.set_int("OfxImageEffectPropSequentialRenderStatus", i32::from(render_status.sequential));
+    seq.set_int("OfxImageEffectPropInteractiveRenderStatus", i32::from(render_status.interactive));
     gpu_args(&seq);
     let gl_failed = |status: OfxStatus| gl && matches!(status, kOfxStatGPUOutOfMemory | kOfxStatGPURenderFailed);
     let status = call(entry, "OfxImageEffectActionBeginSequenceRender", h, Some(&seq), None);
@@ -1580,9 +1626,9 @@ fn render_actions(
     args.set_str("OfxImageEffectPropFieldToRender", "OfxFieldNone");
     args.set_ints("OfxImageEffectPropRenderWindow", &window);
     args.set_doubles("OfxImageEffectPropRenderScale", &req.render_scale);
-    args.set_int("OfxImageEffectPropSequentialRenderStatus", 0);
-    args.set_int("OfxImageEffectPropInteractiveRenderStatus", 1);
-    args.set_int("OfxImageEffectPropRenderQualityDraft", 0);
+    args.set_int("OfxImageEffectPropSequentialRenderStatus", i32::from(render_status.sequential));
+    args.set_int("OfxImageEffectPropInteractiveRenderStatus", i32::from(render_status.interactive));
+    args.set_int("OfxImageEffectPropRenderQualityDraft", i32::from(render_status.draft));
     gpu_args(&args);
     let status = call(entry, "OfxImageEffectActionRender", h, Some(&args), None);
     call(entry, "OfxImageEffectActionEndSequenceRender", h, Some(&seq), None);

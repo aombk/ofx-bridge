@@ -996,6 +996,37 @@ pub struct RenderRequest {
     /// `time`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_time: Option<f64>,
+    /// What kind of render this is (`kOfxPropIsInteractive`,
+    /// `kOfxImageEffectPropInteractiveRenderStatus`, `…SequentialRenderStatus`,
+    /// `…RenderQualityDraft`). `None`: an interactive render, not sequential, not draft
+    /// ([`RenderStatus::default`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<RenderStatus>,
+    /// Parameters in `params` whose value changed because time moved (their animation), not
+    /// because of an edit: the plug-in hears of them with `kOfxChangeTime` instead of
+    /// `kOfxChangeUserEdited`, as for parameters with `keys`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub time_changed: Vec<String>,
+}
+
+/// The render status flags a plug-in is told (in `kOfxImageEffectActionBeginSequenceRender` and
+/// `kOfxImageEffectActionRender`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RenderStatus {
+    /// A user is waiting for the frame (a viewer), rather than a final render (an export).
+    pub interactive: bool,
+    /// Frames are rendered in order, one after the other (an export of a range).
+    pub sequential: bool,
+    /// Speed over quality is fine (a draft or reduced-resolution preview).
+    pub draft: bool,
+}
+
+impl Default for RenderStatus {
+    /// What hosts say when they don't know better: interactive, not sequential, not draft.
+    fn default() -> RenderStatus {
+        RenderStatus { interactive: true, sequential: false, draft: false }
+    }
 }
 
 fn square() -> f64 {
