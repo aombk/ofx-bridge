@@ -500,15 +500,20 @@ impl Clip {
         for k in ["OfxImageEffectPropFrameRate", "OfxImageEffectPropUnmappedFrameRate"] {
             p.set_double(k, frame_rate);
         }
-        for k in ["OfxImageEffectPropFrameRange", "OfxImageEffectPropUnmappedFrameRange"] {
-            p.set_doubles(k, &[0.0, duration.max(0.0)]);
-        }
+        self.set_duration(duration);
         p.set_str("OfxImageClipPropFieldOrder", "OfxFieldNone");
         p.set_int("OfxImageClipPropContinuousSamples", 0);
         p.set_str("OfxImageClipPropColourspace", "");
         // DaVinci Resolve's extension (its name is the macro's own): the image is a thumbnail.
         // Dehancer reads it, and without it posts an error and leaves the picture alone.
         p.set_int(RESOLVE_THUMBNAIL, 0);
+    }
+
+    /// The frames the clip has, for a length in frames: first and last, both included.
+    pub fn set_duration(&self, duration: f64) {
+        for k in ["OfxImageEffectPropFrameRange", "OfxImageEffectPropUnmappedFrameRange"] {
+            self.props.set_doubles(k, &[0.0, (duration - 1.0).max(0.0)]);
+        }
     }
 
     /// Whether images go to the plug-in as alpha alone (`kOfxImageEffectPropComponents`).

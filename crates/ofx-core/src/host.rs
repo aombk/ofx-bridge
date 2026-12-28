@@ -530,6 +530,18 @@ impl Host {
         Ok((id, domain))
     }
 
+    /// Instance `id`'s clip is `duration` frames long now. It stays the same instance: what the
+    /// plug-in keeps in it (an analysis, values it set itself) is not lost.
+    pub fn set_duration(&mut self, id: u64, duration: f64) -> Result<(), String> {
+        let inst = self.instances.get_mut(&id).ok_or("no such instance")?;
+        inst.project.duration = duration;
+        inst.effect.props.set_double("OfxImageEffectInstancePropEffectDuration", duration.max(1.0));
+        for c in lock(&inst.effect.clips).iter() {
+            c.set_duration(duration);
+        }
+        Ok(())
+    }
+
     /// The persistent message of instance `id` (`setPersistentMessage`), if it has one.
     pub fn persistent(&self, id: u64) -> Option<ofx_protocol::PluginMessage> {
         suites::persistent(self.instances.get(&id)?.effect.handle())
@@ -2664,6 +2676,19 @@ mod tests {
             time_changed: Vec::new(),
         }
     }
+    #[test]
+    fn a_clip_ends_at_its_last_frame_also_after_its_length_changes() {
+        let (_guard, mut host, id) = host_with(window, Depth::Float);
+        let ranges = |host: &Host| -> Vec<Vec<f64>> {
+            let clips = lock(&host.instances[&id].effect.clips);
+            clips.iter().flat_map(|c| ["OfxImageEffectPropFrameRange", "OfxImageEffectPropUnmappedFrameRange"].map(|k| c.props.doubles(k))).collect()
+        };
+        assert_eq!(ranges(&host), vec![vec![0.0, 99.0]; 4]);
+        host.set_duration(id, 40.0).expect("the same instance");
+        assert_eq!(ranges(&host), vec![vec![0.0, 39.0]; 4]);
+        assert_eq!(host.instances[&id].effect.props.doubles("OfxImageEffectInstancePropEffectDuration"), [40.0]);
+    }
+
     #[test]
     fn instances_need_a_described_plug_in_and_context() {
         // (no GPU APIs opened: `Host::new` would)
