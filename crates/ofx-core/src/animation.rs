@@ -44,6 +44,10 @@ struct Request {
 
 static CURRENT: Mutex<Option<Request>> = Mutex::new(None);
 
+/// Held by each test that makes requests: there is one at a time.
+#[cfg(test)]
+pub static ONE_REQUEST: Mutex<()> = Mutex::new(());
+
 /// Values at other times can be asked for while this lives (one render or button press).
 pub struct Scope;
 
@@ -233,6 +237,7 @@ mod tests {
 
     #[test]
     fn values_at_other_times_are_fetched_once_per_request() {
+        let _one = lock(&ONE_REQUEST);
         let mut asked: Vec<Vec<f64>> = Vec::new();
         let mut ask = |times: &[f64]| -> Option<Vec<BTreeMap<String, ParamValue>>> {
             asked.push(times.to_vec());

@@ -1765,6 +1765,7 @@ mod key_tests {
 
     #[test]
     fn keyframes_a_plug_in_sets_count_only_while_recorded() {
+        let _one = lock(&crate::animation::ONE_REQUEST);
         let e = Effect::descriptor("test");
         e.params.define("OfxParamTypeDouble", "gain").unwrap();
         e.params.define("OfxParamTypeDouble", "fixed").unwrap();

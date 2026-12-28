@@ -323,7 +323,7 @@ impl OfxEffect {
                     if s - f > 1e-6 { vec![f + 1.0] } else { vec![] }
                 }
                 (None, Some(m)) if temporal => {
-                    let ranges = b.host().frames_needed(instance, now).unwrap_or_default();
+                    let ranges = b.host().frames_needed_with(instance, now, &send).unwrap_or_default();
                     other_times(ranges.get(m).map(Vec::as_slice).unwrap_or(&[]), now)
                 }
                 _ => vec![],
