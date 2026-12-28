@@ -8,7 +8,8 @@
 pub struct Mapping {
     ptr: *mut u8,
     len: usize,
-    /// Windows: the section handle of a region made here, kept open so its name stays (0: none).
+    /// The section handle of a region made here, kept open so its name stays (0: none).
+    #[cfg(windows)]
     section: usize,
 }
 
@@ -163,7 +164,7 @@ mod imp {
         if p == libc::MAP_FAILED {
             return Err(format!("mmap {what}: {}", std::io::Error::last_os_error()));
         }
-        Ok(Mapping { ptr: p.cast(), len, section: 0 })
+        Ok(Mapping { ptr: p.cast(), len })
     }
 
     pub fn create(name: &str, len: usize) -> Result<Mapping, String> {
@@ -204,7 +205,7 @@ mod imp {
             if p == libc::MAP_FAILED {
                 return Err(format!("mmap {name}: {}", std::io::Error::last_os_error()));
             }
-            Ok(Mapping { ptr: p.cast(), len, section: 0 })
+            Ok(Mapping { ptr: p.cast(), len })
         }
     }
 

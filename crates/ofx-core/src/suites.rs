@@ -728,6 +728,8 @@ unsafe fn message_str(p: *const c_char) -> String {
 /// # Safety
 /// `format` is NULL or a NUL-terminated string, and the variadic arguments match its
 /// conversions.
+// (a C long is an i64 already on Linux and macOS, an i32 on Windows)
+#[allow(clippy::useless_conversion)]
 unsafe fn format_message(format: *const c_char, args: &mut std::ffi::VaList<'_>) -> String {
     // SAFETY: NUL-terminated format string (or NULL).
     let f = unsafe { message_str(format) };
