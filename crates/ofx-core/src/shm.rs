@@ -11,6 +11,9 @@ pub struct Mapping {
     /// The section handle of a region made here, kept open so its name stays (0: none).
     #[cfg(windows)]
     section: usize,
+    /// The name of a region made here, forgotten with it.
+    #[cfg(unix)]
+    made: Option<String>,
 }
 
 // SAFETY: plain memory; the protocol orders every access (one request at a time).
@@ -29,7 +32,8 @@ impl Mapping {
     }
 
     /// A new region of `len` bytes named `name` (letters, digits, `-`), which [`Mapping::open`]
-    /// opens by name while this mapping lives.
+    /// opens by name while this mapping lives (on Unix in this process only: no name is left in
+    /// the system, so nothing stays behind however the process ends).
     pub fn create(name: &str, len: u64) -> Result<Mapping, String> {
         let len = usize::try_from(len).map_err(|_| "shared memory too large")?;
         if len == 0 || len > (1 << 31) {
@@ -156,7 +160,21 @@ mod imp {
 
 #[cfg(unix)]
 mod imp {
+    use std::collections::HashMap;
+    use std::fs::File;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::sync::{Mutex, PoisonError};
+
     use super::Mapping;
+
+    /// The regions made here, by name. POSIX names outlive the process that made them (they
+    /// fill `/dev/shm` until a restart), so a region's name is removed at once and this process
+    /// opens it through the descriptor kept here.
+    static MADE: Mutex<Option<HashMap<String, File>>> = Mutex::new(None);
+
+    fn made<R>(f: impl FnOnce(&mut HashMap<String, File>) -> R) -> R {
+        f(MADE.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert_with(HashMap::new))
+    }
 
     fn map(fd: i32, len: usize, what: &str) -> Result<Mapping, String> {
         // SAFETY: mapping `len` bytes of an open descriptor shared.
@@ -164,35 +182,35 @@ mod imp {
         if p == libc::MAP_FAILED {
             return Err(format!("mmap {what}: {}", std::io::Error::last_os_error()));
         }
-        Ok(Mapping { ptr: p.cast(), len })
+        Ok(Mapping { ptr: p.cast(), len, made: None })
     }
 
     pub fn create(name: &str, len: usize) -> Result<Mapping, String> {
         let c = std::ffi::CString::new(format!("/{name}")).map_err(|e| e.to_string())?;
-        // SAFETY: POSIX calls with a valid name; the region is unlinked when the mapping goes
-        // (see `Drop`: no, names are unlinked by whoever made them; here right after the host
-        // opened it is not knowable, so the name stays until this process ends).
-        unsafe {
-            let fd = libc::shm_open(c.as_ptr(), libc::O_RDWR | libc::O_CREAT, 0o600);
+        // SAFETY: POSIX calls with a valid name; the descriptor is owned by the `File` alone.
+        let file = unsafe {
+            let fd = libc::shm_open(c.as_ptr(), libc::O_RDWR | libc::O_CREAT | libc::O_EXCL, 0o600);
             if fd < 0 {
                 return Err(format!("shm_open {name}: {}", std::io::Error::last_os_error()));
             }
-            if libc::ftruncate(fd, len as libc::off_t) != 0 {
-                libc::close(fd);
-                return Err(format!("ftruncate {name}: {}", std::io::Error::last_os_error()));
-            }
-            let m = map(fd, len, name);
-            libc::close(fd);
-            m
-        }
+            libc::shm_unlink(c.as_ptr());
+            File::from_raw_fd(fd)
+        };
+        file.set_len(len as u64).map_err(|e| format!("ftruncate {name}: {e}"))?;
+        let mut m = map(file.as_raw_fd(), len, name)?;
+        made(|all| all.insert(name.to_string(), file));
+        m.made = Some(name.to_string());
+        Ok(m)
     }
 
-    pub fn file(file: &std::fs::File, len: usize) -> Result<Mapping, String> {
-        use std::os::fd::AsRawFd;
+    pub fn file(file: &File, len: usize) -> Result<Mapping, String> {
         map(file.as_raw_fd(), len, "the frame exchange file")
     }
 
     pub fn open(name: &str, len: usize) -> Result<Mapping, String> {
+        if let Some(m) = made(|all| all.get(name).map(|f| map(f.as_raw_fd(), len, name))) {
+            return m;
+        }
         let c = std::ffi::CString::new(format!("/{name}")).map_err(|e| e.to_string())?;
         // SAFETY: POSIX calls with a valid name; the descriptor is closed after mapping.
         unsafe {
@@ -205,12 +223,15 @@ mod imp {
             if p == libc::MAP_FAILED {
                 return Err(format!("mmap {name}: {}", std::io::Error::last_os_error()));
             }
-            Ok(Mapping { ptr: p.cast(), len })
+            Ok(Mapping { ptr: p.cast(), len, made: None })
         }
     }
 
     impl Drop for Mapping {
         fn drop(&mut self) {
+            if let Some(name) = &self.made {
+                made(|all| all.remove(name));
+            }
             // SAFETY: unmapping our own mapping once.
             unsafe { libc::munmap(self.ptr.cast(), self.len) };
         }
@@ -229,6 +250,8 @@ mod tests {
         let b = Mapping::open(&name, 4096).expect("open by name");
         a.bytes()[10] = 7;
         assert_eq!(b.bytes()[10], 7);
+        #[cfg(target_os = "linux")]
+        assert!(!std::path::Path::new("/dev/shm").join(&name).exists(), "no name stays behind in the system");
         let path = std::env::temp_dir().join(format!("ofx-core-map-{}", std::process::id()));
         let mut f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path).expect("file");
         f.write_all(&[1u8; 8192]).expect("write");
