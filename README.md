@@ -6,8 +6,13 @@ EffectCraft's helper protocol (version 1, `docs/external-helpers.md` in EffectCr
 OFX plug-ins outside EffectCraft, each binary in a worker process of its own. Nothing in EffectCraft changes; it is not part of EffectCraft
 and isn't supported by its maintainers or by any plug-in vendor.
 
-The OFX host itself is FilmCraft's (`apps/filmcraft-ofx-host` on FilmCraft's `ofx-hosting`
-branch), moved here as a library, **`ofx-core`**, with a thin protocol front-end per app:
+Status: early, tested only on Windows 10 with an NVIDIA RTX 4060 Ti. With EffectCraft 0.27.0,
+`effectcraft-cli` lists the installed plug-ins and renders ia lineGen, ia pixelCam and Dehancer Pro
+at their defaults; the detailed results below are from late-November 2026 builds. Reports from Linux and
+macOS are welcome.
+
+The OFX host itself was written for FilmCraft (`apps/filmcraft-ofx-host` on a local `ofx-hosting`
+branch, not in upstream FilmCraft), and moved here as a library, **`ofx-core`**, with a thin protocol front-end per app:
 
 ```
 EffectCraft ──(pipe: JSON lines)──▶ effectcraft-helper-ofx ──(pipe, same protocol)──▶ worker: effectcraft-helper-ofx --ofx-worker A.ofx ──▶ ofx-core ──▶ A.ofx
@@ -291,10 +296,12 @@ cargo test -- --test-threads=1          # GPU tests run one at a time
   another binary, and three levels deep; and the raw protocol (hello, version check,
   describe, load, errors, ping, shutdown, renders through an exchange file, a hung plug-in
   stopped before EffectCraft's timeout).
-- The plug-ins come from FilmCraft: `cargo xtask ofx-test-plugins --out <dir>` there, then
+- Most of the test plug-ins are built by that FilmCraft branch, which isn't public yet, so the
+  end-to-end tests can't run from this repository alone (the unit tests can):
+  `cargo xtask ofx-test-plugins --out <dir>` there, then
   `OFX_BRIDGE_TEST_PLUGINS=<dir>` (default `../test-plugins` next to this repository). This
   repository's own test plug-in (`EcWorkerTest`) goes into the same folder:
-  `toolsuild-test-plugin.ps1` (MSVC; the OpenFX SDK's `include` folder, default
+  `tools\build-test-plugin.ps1` (MSVC; the OpenFX SDK's `include` folder, default
   `../third_party/openfx/include`, or `-OfxInclude`).
 
 ## License and attributions
