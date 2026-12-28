@@ -82,6 +82,8 @@ struct Instance {
     gl_attached: std::cell::Cell<u8>,
     /// No values of the app's reached it yet: it holds the plug-in's defaults.
     fresh: std::cell::Cell<bool>,
+    /// The log says that its straight output stays so in FilmCraft's GPU memory.
+    told_straight: std::cell::Cell<bool>,
 }
 
 /// What a render produced besides the picture.
@@ -526,7 +528,10 @@ impl Host {
         let pixel_aspect = std::cell::Cell::new(par);
         let gl_attached = std::cell::Cell::new(0);
         let fresh = std::cell::Cell::new(true);
-        self.instances.insert(id, Instance { plugin: key, effect, project, interact: None, param_interacts: HashMap::new(), pixel_aspect, gl_attached, fresh });
+        let told_straight = std::cell::Cell::new(false);
+        let instance =
+            Instance { plugin: key, effect, project, interact: None, param_interacts: HashMap::new(), pixel_aspect, gl_attached, fresh, told_straight };
+        self.instances.insert(id, instance);
         Ok((id, domain))
     }
 
@@ -771,6 +776,8 @@ impl Host {
         *lock(&suites::TIME) = (time, 0.0, inst.project.duration.max(1.0));
         let changed = set_params(&inst.effect, values);
         set_keys(&inst.effect, keys, self.any_time);
+        let masters = inst.effect.props.strings("OfxImageEffectPropClipPreferencesSlaveParam");
+        let mut prefs_changed = changed.iter().any(|n| masters.contains(n));
         // FilmCraft's own edits first, so the plug-in reacts to the button with current values.
         let (timed, edited): (Vec<String>, Vec<String>) = changed.into_iter().partition(|n| time_changed.contains(n));
         let first = report_edits(plugin.entry, inst, &edited, &timed, time, scale);
@@ -814,8 +821,13 @@ impl Host {
             }
         }
         let key_ops = suites::take_key_ops();
-        let after = param_snapshot(&inst.effect);
-        Ok(Changes { values: unkeyed(diff(&before, after), &key_ops), state: param_states(&plugin.info, &inst.effect), keys: key_ops })
+        let set = diff(&before, param_snapshot(&inst.effect));
+        // The render that follows finds these values set already, so it wouldn't ask.
+        prefs_changed |= set.keys().any(|n| masters.contains(n));
+        if prefs_changed {
+            clip_preferences(plugin.entry, &inst.effect, depth, par);
+        }
+        Ok(Changes { values: unkeyed(set, &key_ops), state: param_states(&plugin.info, &inst.effect), keys: key_ops })
     }
 
     /// `kOfxImageEffectActionGetFramesNeeded`: the frame ranges of each input clip (the render
@@ -1461,6 +1473,23 @@ impl Host {
             let out = unsafe { std::slice::from_raw_parts_mut(p, out_len) };
             region::clear_outside(out, usize::try_from(req.output.row_bytes).map_err(|_| "rows too long")?, req.output.bounds, window);
         }
+        // Apps take premultiplied pictures (an identity output is one already).
+        let state = |c: &crate::objects::Clip| c.props.string("OfxImageEffectPropPreMultiplication");
+        let straight = lock(&inst.effect.clips).iter().any(|c| c.name == "Output" && state(c).as_deref() == Some(UNPREMULTIPLIED));
+        if straight && !identity && !empty {
+            match out_host {
+                Some(p) => {
+                    // SAFETY: `p` points to `out_len` writable bytes (a blob we own or a checked
+                    // shared range), and nothing else refers to them now.
+                    let out = unsafe { std::slice::from_raw_parts_mut(p, out_len) };
+                    depth::premultiply(out, usize::try_from(req.output.row_bytes).map_err(|_| "rows too long")?, req.output.bounds, window);
+                }
+                None if !inst.told_straight.replace(true) => {
+                    log::warn!("{}: its output isn't premultiplied; FilmCraft's GPU memory is left as it is", inst.plugin.0);
+                }
+                None => {}
+            }
+        }
         let preferred = if req.colour.is_some() { preferred_colourspaces(&inst.effect) } else { BTreeMap::new() };
         let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
         let timings = [ms(prepared_at), ms(rendered_at.saturating_sub(prepared_at)), ms(started.elapsed().saturating_sub(rendered_at))];
@@ -1673,10 +1702,14 @@ fn render_actions(
     Ok(None)
 }
 
+/// `kOfxImageUnPreMultiplied`: straight colour, not multiplied by alpha.
+const UNPREMULTIPLIED: &str = "OfxImageAlphaUnPremultiplied";
+
 /// Asks for clip preferences (at creation, and when an input is connected or disconnected),
 /// offering RGBA at the plug-in's depth, or alpha alone on clips that only take alpha. A plug-in
 /// may ask for alpha alone on an input that takes both (a mask); FilmCraft then sends the alpha
-/// channel. Other answers are logged (FilmCraft has no other layout to give).
+/// channel. It may also say that its output isn't premultiplied; the host multiplies it then.
+/// Other answers are logged (FilmCraft has no other layout to give).
 fn clip_preferences(entry: OfxPluginEntryPoint, effect: &Effect, depth: Depth, par: f64) {
     let out = PropertySet::new();
     let supported = |c: &crate::objects::Clip| c.props.strings("OfxImageEffectPropSupportedComponents");
@@ -1692,7 +1725,11 @@ fn clip_preferences(entry: OfxPluginEntryPoint, effect: &Effect, depth: Depth, p
     out.set_int("OfxImageClipPropContinuousSamples", 0);
     out.set_int("OfxImageEffectFrameVarying", 0);
     let status = call(entry, "OfxImageEffectActionGetClipPreferences", effect.handle(), None, Some(&out));
+    let output = out.string("OfxImageEffectPropPreMultiplication").filter(|s| ok(status) && s == UNPREMULTIPLIED);
     for c in lock(&effect.clips).iter() {
+        if c.name == "Output" {
+            c.props.set_str("OfxImageEffectPropPreMultiplication", output.as_deref().unwrap_or("OfxImageAlphaPremultiplied"));
+        }
         let comp = out.string(&format!("OfxImageClipPropComponents_{}", c.name)).unwrap_or_default();
         let list = supported(c);
         let takes_alpha = list.iter().any(|s| s == "OfxImageComponentAlpha");
@@ -2686,5 +2723,42 @@ mod tests {
         let project = ProjectInfo { width: 16, height: 16, pixel_aspect: 1.0, frame_rate: 25.0, duration: 1.0 };
         assert!(host.create_instance("com.example.None", "Transition", project.clone(), None).is_err());
         assert!(host.create_instance("com.example.None", "Retimer", project, None).is_err());
+    }
+
+    /// Draws straight colour, and says so, while `value` is 1.
+    extern "C" fn straight(action: *const std::ffi::c_char, effect: *const c_void, _: OfxPropertySetHandle, out: OfxPropertySetHandle) -> OfxStatus {
+        let Some(e) = Effect::from_handle(effect) else { return kOfxStatReplyDefault };
+        if is(action, "OfxImageEffectActionGetClipPreferences")
+            && value(e) == 1
+            && let Some(out) = PropertySet::from_handle(out)
+        {
+            out.set_str("OfxImageEffectPropPreMultiplication", UNPREMULTIPLIED);
+            return kOfxStatOK;
+        }
+        if is(action, "OfxImageEffectActionRender") {
+            for c in lock(&e.clips).iter().filter(|c| c.name == "Output") {
+                let p = c.image_at(10.0).map_or(std::ptr::null_mut(), |i| i.data as *mut u8);
+                let px = floats(&[0.8, 0.4, 0.2, 0.5].repeat(4));
+                // SAFETY: the host's output, 64 bytes.
+                unsafe { std::ptr::copy_nonoverlapping(px.as_ptr(), p, px.len()) };
+            }
+            return kOfxStatOK;
+        }
+        kOfxStatReplyDefault
+    }
+
+    #[test]
+    fn straight_output_is_multiplied_also_when_a_button_press_brought_the_value() {
+        let (as_drawn, multiplied) = (floats(&[0.8, 0.4, 0.2, 0.5].repeat(4)), floats(&[0.4, 0.2, 0.1, 0.5].repeat(4)));
+        let source = [vec![0u8; 64]];
+        let (_guard, mut host, id) = host_with(straight, Depth::Float);
+        host.instances[&id].effect.props.set_strs("OfxImageEffectPropClipPreferencesSlaveParam", &["value"]);
+        assert_eq!(host.render(&request(id, 0), &source).expect("rendered").pixels, as_drawn);
+        assert_eq!(host.render(&request(id, 1), &source).expect("rendered").pixels, multiplied);
+        assert_eq!(host.render(&request(id, 0), &source).expect("rendered").pixels, as_drawn);
+        // as EffectCraft's helper does: the press brings the values, the render none
+        let mut req = request(id, 1);
+        host.press_button(id, "value", 10.0, [1.0, 1.0], &std::mem::take(&mut req.params), &BTreeMap::new()).expect("pressed");
+        assert_eq!(host.render(&req, &source).expect("rendered").pixels, multiplied);
     }
 }

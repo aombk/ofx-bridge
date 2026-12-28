@@ -550,7 +550,9 @@ impl Clip {
         p.set_str("OfxPropType", "OfxTypeImage");
         p.set_str("OfxImageEffectPropPixelDepth", img.depth.ofx_name());
         p.set_str("OfxImageEffectPropComponents", if img.alpha { "OfxImageComponentAlpha" } else { "OfxImageComponentRGBA" });
-        p.set_str("OfxImageEffectPropPreMultiplication", "OfxImageAlphaPremultiplied");
+        // (the output's is the plug-in's to say, in its clip preferences)
+        let state = self.props.string("OfxImageEffectPropPreMultiplication");
+        p.set_str("OfxImageEffectPropPreMultiplication", state.as_deref().unwrap_or("OfxImageAlphaPremultiplied"));
         p.set_doubles("OfxImageEffectPropRenderScale", &img.render_scale);
         p.set_double("OfxImagePropPixelAspectRatio", img.pixel_aspect);
         // CPU address, CUDA device pointer or OpenCL buffer (`cl_mem`); never an OpenCL image, so

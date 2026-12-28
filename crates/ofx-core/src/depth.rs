@@ -205,6 +205,25 @@ pub fn prepare(src: &[u8], src_row: usize, src_bounds: [i32; 4], bounds: [i32; 4
     Ok((out, row))
 }
 
+/// Multiplies colour by alpha in the pixels of a float RGBA picture (rows `row` bytes apart,
+/// covering `bounds`) inside `window`.
+pub fn premultiply(pixels: &mut [u8], row: usize, bounds: [i32; 4], window: [i32; 4]) {
+    let Some(w) = crate::region::intersect(bounds, window) else { return };
+    let span = |a: i32, b: i32| usize::try_from(i64::from(a) - i64::from(b)).unwrap_or(0);
+    let (x0, x1) = (span(w[0], bounds[0]) * 16, span(w[2], bounds[0]) * 16);
+    for y in span(w[1], bounds[1])..span(w[3], bounds[1]) {
+        let start = y.saturating_mul(row);
+        let Some(line) = pixels.get_mut(start.saturating_add(x0)..start.saturating_add(x1)) else { return };
+        for px in line.as_chunks_mut::<16>().0 {
+            let (colour, alpha) = px.split_at_mut(12);
+            let Some(a) = alpha.first_chunk::<4>().map(|a| f32::from_le_bytes(*a)) else { return };
+            for c in colour.as_chunks_mut::<4>().0 {
+                *c = (f32::from_le_bytes(*c) * a).to_le_bytes();
+            }
+        }
+    }
+}
+
 /// Converts tightly packed `depth` pixels back to RGBA f32 in `dst` (rows `dst_row` bytes
 /// apart). Errors when either buffer is too short.
 pub fn decode(src: &[u8], width: usize, height: usize, depth: Depth, dst: &mut [u8], dst_row: usize) -> Result<(), String> {
@@ -247,6 +266,20 @@ fn check_len(len: usize, row: usize, used: usize, height: usize, what: &str) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn straight_colour_is_multiplied_by_alpha() {
+        let (straight, done) = ([0.8f32, 0.4, 0.2, 0.5], [0.4f32, 0.2, 0.1, 0.5]);
+        let bytes = |v: &[&[f32]]| -> Vec<u8> { v.concat().iter().flat_map(|v| v.to_le_bytes()).collect() };
+        // two rows of three pixels at (-1, 5), each followed by 8 bytes that aren't pixels; the
+        // window is the first row's last two
+        let end = [9.0f32, 9.0];
+        let mut px = bytes(&[&straight, &straight, &straight, &end, &straight, &straight, &straight, &end]);
+        premultiply(&mut px, 56, [-1, 5, 2, 7], [0, 4, 9, 6]);
+        assert_eq!(px, bytes(&[&straight, &done, &done, &end, &straight, &straight, &straight, &end]));
+        premultiply(&mut px, 56, [-1, 5, 2, 7], [-1, 6, 2, 7]);
+        assert_eq!(px, bytes(&[&straight, &done, &done, &end, &done, &done, &done, &end]));
+    }
 
     #[test]
     fn picks_the_deepest_supported_depth() {
