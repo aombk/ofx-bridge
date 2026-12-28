@@ -1249,9 +1249,12 @@ impl Host {
         let mut fetched_maps: HashMap<String, Mapping> = HashMap::new();
         // Pixels the app handed over; each buffer's heap block stays put while the list grows.
         let mut fetched_owned: Vec<Vec<u8>> = Vec::new();
+        // The same, converted to the plug-in's depth.
+        let mut fetched_converted: Vec<Vec<u8>> = Vec::new();
         let mut fetched_dev: Vec<Buffer<'_>> = Vec::new();
         let mut fetch = |clip: &str, t: f64| -> Option<ClipImage> {
-            if depth != Depth::Float || fetched_maps.len() + fetched_owned.len() >= MAX_OTHER_FRAMES {
+            // (one region can hold many frames, but each one converted takes memory of its own)
+            if fetched_maps.len() + fetched_owned.len() >= MAX_OTHER_FRAMES || fetched_converted.len() >= MAX_OTHER_FRAMES {
                 return None;
             }
             let (bounds, row_bytes, p, bytes) = match crate::frontend::ask_frame(clip, t)? {
@@ -1273,7 +1276,19 @@ impl Host {
                     (bounds, desc.row_bytes, fetched_owned.last()?.as_ptr().cast_mut(), bytes)
                 }
             };
+            let mut row_bytes = i32::try_from(row_bytes).ok()?;
             let data = match gpu {
+                // (a plug-in that doesn't take float pictures always renders on the CPU)
+                None if depth != Depth::Float => {
+                    let span = |a: i32, b: i32| usize::try_from(i64::from(b) - i64::from(a)).ok();
+                    let (w, h) = (span(bounds[0], bounds[2])?, span(bounds[1], bounds[3])?);
+                    // SAFETY: `bytes` bytes at `p` are readable: checked against the mapping by
+                    // `range`, or against the length of the pixels handed over.
+                    let src = unsafe { std::slice::from_raw_parts(p.cast_const(), bytes as usize) };
+                    fetched_converted.push(depth::encode(src, usize::try_from(row_bytes).ok()?, w, h, depth).ok()?);
+                    row_bytes = i32::try_from(w.checked_mul(depth.pixel_bytes())?).ok()?;
+                    fetched_converted.last()?.as_ptr() as usize
+                }
                 Some(c) => {
                     let d = c.alloc(usize::try_from(bytes).ok()?).ok()?;
                     // SAFETY: `bytes` bytes at `p` are readable: checked against the mapping by
@@ -1285,16 +1300,7 @@ impl Host {
                 }
                 None => p as usize,
             };
-            Some(ClipImage {
-                data,
-                bounds,
-                rod: bounds,
-                row_bytes: i32::try_from(row_bytes).ok()?,
-                render_scale: scale,
-                depth,
-                alpha: false,
-                pixel_aspect: par,
-            })
+            Some(ClipImage { data, bounds, rod: bounds, row_bytes, render_scale: scale, depth, alpha: false, pixel_aspect: par })
         };
         // An OpenGL render draws into a framebuffer the output's size, copied into the output
         // buffer afterwards.
@@ -2596,6 +2602,71 @@ mod tests {
         let three = BTreeMap::from([("value".to_string(), ParamValue::Int(vec![3]))]);
         assert_eq!(host.frames_needed_with(id, 10.0, &three).expect("frames")["Source"], [[7.0, 13.0]]);
         assert_eq!(host.frames_needed(id, 10.0).expect("frames")["Source"], [[10.0, 10.0]], "the instance keeps its own value");
+    }
+
+    /// The app: frame `t` is filled with `t / 255`; all frames come from one shared region.
+    struct App {
+        region: Mapping,
+        asked: usize,
+    }
+
+    impl App {
+        fn new() -> App {
+            App { region: Mapping::create(&App::name(), 64).expect("a region"), asked: 0 }
+        }
+        fn name() -> String {
+            format!("ofx-core-frames-test-{}", std::process::id())
+        }
+    }
+
+    impl crate::Frontend for App {
+        fn frame(&mut self, _clip: &str, t: f64) -> Option<crate::Frame> {
+            self.asked += 1;
+            self.region.bytes().copy_from_slice(&floats(&[t as f32 / 255.0; 16]));
+            Some(crate::Frame::Desc(ImageDesc::packed([0, 0, 2, 2], ImageMemory::Shared { name: App::name(), len: 64, offset: 0 })))
+        }
+        fn params(&mut self, _times: &[f64]) -> Option<Vec<BTreeMap<String, ParamValue>>> {
+            None
+        }
+    }
+
+    /// An 8-bit plug-in that reads the `value` frames before the current one, without having said
+    /// so, and answers with the red of the first.
+    extern "C" fn earlier(action: *const std::ffi::c_char, effect: *const c_void, _: OfxPropertySetHandle, _: OfxPropertySetHandle) -> OfxStatus {
+        if is(action, "OfxImageEffectActionRender")
+            && let Some(e) = Effect::from_handle(effect)
+        {
+            let mut red = 0;
+            for back in (1..=value(e)).rev() {
+                for c in lock(&e.clips).iter().filter(|c| c.name == "Source") {
+                    suites::bring_frame(c, 10.0 - f64::from(back));
+                    let p = c.image_at(10.0 - f64::from(back)).map_or(std::ptr::null(), |i| i.data as *const u8);
+                    if red == 0 && !p.is_null() {
+                        // SAFETY: the host's picture, 16 bytes.
+                        red = unsafe { *p };
+                    }
+                }
+            }
+            for c in lock(&e.clips).iter().filter(|c| c.name == "Output") {
+                let p = c.image_at(10.0).map_or(std::ptr::null_mut(), |i| i.data as *mut u8);
+                // SAFETY: the host's output, 16 bytes.
+                unsafe { std::ptr::write_bytes(p, red, 16) };
+            }
+            return kOfxStatOK;
+        }
+        kOfxStatReplyDefault
+    }
+
+    #[test]
+    fn an_8_bit_plug_in_gets_the_other_frames_it_asks_for() {
+        let (_guard, mut host, id) = host_with(earlier, Depth::Byte);
+        let mut app = App::new();
+        let source = [floats(&[10.0 / 255.0; 16])];
+        let done = crate::with_frontend(&mut app, || host.render(&request(id, 2), &source)).expect("rendered");
+        assert_eq!(done.pixels, floats(&[8.0 / 255.0; 16]), "frame 8, not the current one");
+        app.asked = 0;
+        crate::with_frontend(&mut app, || host.render(&request(id, 40), &source)).expect("rendered");
+        assert_eq!(app.asked, MAX_OTHER_FRAMES, "converted frames count towards the limit");
     }
 
     /// Sets `derived` to ten times `value` whenever `value` is edited.
