@@ -20,7 +20,7 @@ use ofx_protocol::{PluginInfo, SkippedPlugin};
 use serde::{Deserialize, Serialize};
 
 /// The description cache's format; older caches are ignored.
-const CACHE_VERSION: u32 = 1;
+const CACHE_VERSION: u32 = 2;
 const CACHE_FILE: &str = "ofx-descriptions.json";
 const SETTINGS_FILE: &str = "ofx-helper.json";
 /// How long one binary may take to describe.
