@@ -526,8 +526,7 @@ impl Host {
         let pixel_aspect = std::cell::Cell::new(par);
         let gl_attached = std::cell::Cell::new(0);
         let fresh = std::cell::Cell::new(true);
-        self.instances
-            .insert(id, Instance { plugin: key, effect, project, interact: None, param_interacts: HashMap::new(), pixel_aspect, gl_attached, fresh });
+        self.instances.insert(id, Instance { plugin: key, effect, project, interact: None, param_interacts: HashMap::new(), pixel_aspect, gl_attached, fresh });
         Ok((id, domain))
     }
 
@@ -774,8 +773,9 @@ impl Host {
         set_keys(&inst.effect, keys, self.any_time);
         // FilmCraft's own edits first, so the plug-in reacts to the button with current values.
         let (timed, edited): (Vec<String>, Vec<String>) = changed.into_iter().partition(|n| time_changed.contains(n));
-        report_edits(plugin.entry, inst, &edited, &timed, time, scale);
+        let first = report_edits(plugin.entry, inst, &edited, &timed, time, scale);
         instance_changed(plugin.entry, &inst.effect, &timed, time, scale, TIME_CHANGED);
+        set_params(&inst.effect, &first);
         let before = param_snapshot(&inst.effect);
         suites::record_key_ops();
         *lock(&suites::DIALOGS) = Some(Vec::new());
@@ -1002,10 +1002,11 @@ impl Host {
             changed.into_iter().partition(|n| req.keys.contains_key(n) || moved == Some(n.as_str()) || req.time_changed.contains(n));
         let before = param_snapshot(&inst.effect);
         suites::record_key_ops();
-        report_edits(plugin.entry, inst, &edited, &timed, req.time, req.render_scale);
+        let first = report_edits(plugin.entry, inst, &edited, &timed, req.time, req.render_scale);
         let key_ops = suites::take_key_ops();
         let plugin_changed = unkeyed(diff(&before, param_snapshot(&inst.effect)), &key_ops);
         instance_changed(plugin.entry, &inst.effect, &timed, req.time, req.render_scale, TIME_CHANGED);
+        set_params(&inst.effect, &first);
         let depth = plugin.depth;
         let scale = req.render_scale;
         // pixels per canonical unit: canonical x is pixels widened by their aspect
@@ -2140,12 +2141,13 @@ fn instance_changed(entry: OfxPluginEntryPoint, effect: &Effect, names: &[String
 /// time, reported by the caller). The first values of an instance are those of a project that was
 /// opened, not one edit after another: a plug-in that answers one of them by setting others
 /// (a keyer that derives its range from the key colour) doesn't replace what the app sent.
-/// Values the app left at their defaults may still follow.
-fn report_edits(entry: OfxPluginEntryPoint, inst: &Instance, edited: &[String], timed: &[String], time: f64, scale: [f64; 2]) {
+/// Values the app left at their defaults may still follow. Returns the first values, to put back
+/// once the plug-in has heard of `timed` too; none for later edits.
+fn report_edits(entry: OfxPluginEntryPoint, inst: &Instance, edited: &[String], timed: &[String], time: f64, scale: [f64; 2]) -> BTreeMap<String, ParamValue> {
     let effect = &inst.effect;
     if !inst.fresh.replace(false) {
         instance_changed(entry, effect, edited, time, scale, USER_EDITED);
-        return;
+        return BTreeMap::new();
     }
     let mut sent = param_snapshot(effect);
     sent.retain(|name, _| edited.contains(name) || timed.contains(name));
@@ -2154,6 +2156,7 @@ fn report_edits(entry: OfxPluginEntryPoint, inst: &Instance, edited: &[String], 
     let back = set_params(effect, &sent);
     instance_changed(entry, effect, &back, time, scale, USER_EDITED);
     set_params(effect, &sent);
+    sent
 }
 
 /// `kOfxActionInstanceChanged` for parameters or clips (`kind`: `OfxTypeParameter`,
@@ -2611,7 +2614,8 @@ mod tests {
     fn a_new_instance_keeps_the_values_it_is_opened_with() {
         let (_guard, mut host, opened) = host_with(derives, Depth::Float);
         let project = ProjectInfo { width: 2, height: 2, pixel_aspect: 1.0, frame_rate: 25.0, duration: 100.0 };
-        let (untouched, _) = host.create_instance("test", "Filter", project, None).expect("an instance");
+        let (untouched, _) = host.create_instance("test", "Filter", project.clone(), None).expect("an instance");
+        let (animated, _) = host.create_instance("test", "Filter", project, None).expect("an instance");
         let derived = |host: &Host, id: u64| param_snapshot(&host.instances[&id].effect)["derived"].clone();
         let source = [floats(&[0.0; 16])];
 
@@ -2627,6 +2631,12 @@ mod tests {
         saved.params.insert("derived".into(), ParamValue::Int(vec![0]));
         host.render(&saved, &source).expect("a render");
         assert_eq!(derived(&host, untouched), ParamValue::Int(vec![30]), "a value left at its default follows");
+
+        let mut saved = request(animated, 3);
+        saved.params.insert("derived".into(), ParamValue::Int(vec![7]));
+        saved.keys.insert("value".into(), vec![0.0, 20.0]);
+        host.render(&saved, &source).expect("a render");
+        assert_eq!(derived(&host, animated), ParamValue::Int(vec![7]), "the same when the other value has keyframes");
     }
 
     fn floats(v: &[f32]) -> Vec<u8> {
