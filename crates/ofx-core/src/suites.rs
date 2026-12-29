@@ -236,7 +236,7 @@ pub fn host(cuda: bool, opencl: bool, opengl: bool) -> *const OfxHost {
         p.set_int("OfxImageEffectPropSupportsMultiResolution", 1);
         p.set_int("OfxImageEffectPropSupportsTiles", 1);
         p.set_int("OfxImageEffectPropTemporalClipAccess", 1);
-        p.set_strs("OfxImageEffectPropSupportedComponents", &["OfxImageComponentRGBA"]);
+        p.set_strs("OfxImageEffectPropSupportedComponents", &["OfxImageComponentRGBA", "OfxImageComponentRGB"]);
         p.set_strs("OfxImageEffectPropSupportedContexts", &["OfxImageEffectContextFilter", "OfxImageEffectContextGeneral", "OfxImageEffectContextGenerator"]);
         // Pictures are float; the helper converts them for plug-ins that want fewer bits.
         p.set_strs("OfxImageEffectPropSupportedPixelDepths", &["OfxBitDepthFloat", "OfxBitDepthHalf", "OfxBitDepthShort", "OfxBitDepthByte"]);

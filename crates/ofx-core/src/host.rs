@@ -16,7 +16,7 @@ use ofx_protocol::{
 
 use crate::animation;
 use crate::cuda::Cuda;
-use crate::depth::{self, Depth};
+use crate::depth::{self, Components, Depth};
 use crate::device::{Buffer, Gpu};
 use crate::ffi::*;
 use crate::gl::Gl;
@@ -779,6 +779,7 @@ impl Host {
         // frame): frames come from the app on demand, in host memory at the plug-in's depth.
         let depth = plugin.depth;
         let par = inst.pixel_aspect.get();
+        let layouts = clip_components(&inst.effect);
         let mut held: Vec<Vec<u8>> = Vec::new();
         let mut fetch = |clip: &str, t: f64| -> Option<ClipImage> {
             if held.len() >= MAX_OTHER_FRAMES {
@@ -787,10 +788,11 @@ impl Host {
             let crate::frontend::Frame::Pixels { bounds, pixels } = crate::frontend::ask_frame(clip, t)? else { return None };
             let desc = ImageDesc::packed(bounds, ImageMemory::Blob { index: 0 });
             let row = usize::try_from(desc.row_bytes).ok()?;
-            let (bytes, row_bytes) = depth::prepare(&pixels, row, bounds, bounds, depth, false).ok()?;
+            let comps = layouts.get(clip).copied().unwrap_or(Components::Rgba);
+            let (bytes, row_bytes) = depth::prepare(&pixels, row, bounds, bounds, depth, comps).ok()?;
             held.push(bytes);
             let data = held.last()?.as_ptr() as usize;
-            Some(ClipImage { data, bounds, rod: bounds, row_bytes: i32::try_from(row_bytes).ok()?, render_scale: scale, depth, alpha: false, pixel_aspect: par })
+            Some(ClipImage { data, bounds, rod: bounds, row_bytes: i32::try_from(row_bytes).ok()?, render_scale: scale, depth, comps, pixel_aspect: par })
         };
         for c in lock(&inst.effect.clips).iter() {
             *lock(&c.time) = time;
@@ -1045,9 +1047,13 @@ impl Host {
         let names: Vec<String> = req.inputs.keys().cloned().collect();
         let rois =
             if empty { HashMap::new() } else { regions_of_interest(plugin.entry, &inst.effect, req.time, scale, region::to_canonical(window, geo), &names) };
-        let alpha_clips: Vec<String> = lock(&inst.effect.clips).iter().filter(|c| c.is_alpha()).map(|c| c.name.clone()).collect();
-        // Plug-ins that don't take float pictures render on the CPU, where the helper converts.
-        let api = req.gpu.filter(|api| depth == Depth::Float && plugin.info.gpu.get(api).is_some_and(|s| s.available()));
+        let layouts = clip_components(&inst.effect);
+        let layout = |clip: &str| layouts.get(clip).copied().unwrap_or(Components::Rgba);
+        let out_comps = layout("Output");
+        let rgb = layouts.values().any(|c| *c == Components::Rgb);
+        // Plug-ins that don't take float pictures, or take RGB ones, render on the CPU, where the
+        // helper converts.
+        let api = req.gpu.filter(|api| depth == Depth::Float && !rgb && plugin.info.gpu.get(api).is_some_and(|s| s.available()));
         let gpu = match api {
             Some(GpuApi::Cuda) => Some(Gpu::Cuda(self.cuda.as_ref().ok_or("CUDA rendering asked for, but this helper has no CUDA device")?)),
             Some(GpuApi::OpenCl) => Some(Gpu::OpenCl(self.opencl.as_ref().ok_or("OpenCL rendering asked for, but this helper has no OpenCL device")?)),
@@ -1065,9 +1071,9 @@ impl Host {
         }
         let mappings = &self.mappings;
         let float_row = |desc: &ImageDesc| i32::try_from(desc.row_bytes).unwrap_or(i32::MAX);
-        // Rows of a picture converted to the plug-in's depth, tightly packed.
-        let converted_row = |desc: &ImageDesc| -> Result<(usize, i32), String> {
-            let row = (desc.width() as usize).checked_mul(depth.pixel_bytes()).ok_or("picture too large")?;
+        // Rows of a picture converted to the plug-in's depth and channels, tightly packed.
+        let converted_row = |desc: &ImageDesc, comps: Components| -> Result<(usize, i32), String> {
+            let row = (desc.width() as usize).checked_mul(comps.count() * depth.component_bytes()).ok_or("picture too large")?;
             Ok((row, i32::try_from(row).map_err(|_| "picture too large")?))
         };
         let size = |desc: &ImageDesc| -> Result<(usize, usize, usize), String> {
@@ -1107,14 +1113,15 @@ impl Host {
         let mut others: Vec<(String, f64, ClipImage)> = Vec::new();
         let all = req.inputs.iter().map(|(c, d)| (c, None, d)).chain(req.other_frames.iter().take(MAX_OTHER_FRAMES).map(|f| (&f.clip, Some(f.time), &f.image)));
         for (clip, at, desc) in all {
-            let alpha = alpha_clips.contains(clip);
+            let comps = layout(clip);
+            let alpha = comps == Components::Alpha;
             // (an infinite region of interest, the default of a plug-in with an infinite region
             // of definition, needs no padding: there is nothing beyond the picture to give)
             let bounds = match rois.get(clip).and_then(|r| region::bounded(*r, geo, Some(desc.bounds))) {
                 Some(roi) => region::padded(desc.bounds, roi),
                 None => desc.bounds,
             };
-            let reshape = alpha || bounds != desc.bounds;
+            let reshape = comps != Components::Rgba || bounds != desc.bounds;
             if bounds != desc.bounds && at.is_none() {
                 log::debug!("{}: {clip} padded from {:?} to {:?} for its region of interest", inst.plugin.0, desc.bounds, bounds);
             }
@@ -1124,7 +1131,7 @@ impl Host {
                 let (_, _, src_row) = size(desc)?;
                 // SAFETY: `p` points to `len` readable bytes (checked by `host_bytes`).
                 let src = unsafe { std::slice::from_raw_parts(p.cast_const(), len) };
-                depth::prepare(src, src_row, desc.bounds, bounds, to, alpha).map_err(|e| format!("{clip}: {e}"))
+                depth::prepare(src, src_row, desc.bounds, bounds, to, comps).map_err(|e| format!("{clip}: {e}"))
             };
             let row_i32 = |row: usize| i32::try_from(row).map_err(|_| "picture too large".to_string());
             let (addr, row, bounds) = match (&desc.memory, gpu) {
@@ -1173,11 +1180,11 @@ impl Host {
                     // SAFETY: `p` points to `len` readable bytes (checked by `host_bytes`).
                     let src = unsafe { std::slice::from_raw_parts(p.cast_const(), len) };
                     converted.push(depth::encode(src, src_row, w, h, depth).map_err(|e| format!("{clip}: {e}"))?);
-                    (converted.last().map_or(0, |b| b.as_ptr() as usize), converted_row(desc)?.1, desc.bounds)
+                    (converted.last().map_or(0, |b| b.as_ptr() as usize), converted_row(desc, comps)?.1, desc.bounds)
                 }
                 (_, None) => (host_bytes(desc, clip)?.0 as usize, float_row(desc), desc.bounds),
             };
-            let image = ClipImage { data: addr, bounds, rod: desc.bounds, row_bytes: row, render_scale: scale, depth, alpha, pixel_aspect: par };
+            let image = ClipImage { data: addr, bounds, rod: desc.bounds, row_bytes: row, render_scale: scale, depth, comps, pixel_aspect: par };
             match at {
                 None => images.push((clip.clone(), image)),
                 Some(t) => others.push((clip.clone(), t, image)),
@@ -1193,7 +1200,7 @@ impl Host {
             ImageMemory::Shared { .. } => Some(host_bytes(&req.output, "output")?.0),
             ImageMemory::Gpu(_) => None,
         };
-        // The plug-in renders into this when its depth isn't float.
+        // The plug-in renders into this when its depth isn't float or its output isn't RGBA.
         let mut out_converted: Vec<u8> = Vec::new();
         let (out_addr, out_row) = match (&req.output.memory, gpu) {
             (ImageMemory::Gpu(g), Some(c)) => {
@@ -1205,8 +1212,8 @@ impl Host {
                 (device.last().map_or(0, Buffer::image_data), float_row(&req.output))
             }
             (ImageMemory::Gpu(_), None) => return Err("GPU output for a CPU render".into()),
-            (_, None) if depth != Depth::Float => {
-                let (row, row_i32) = converted_row(&req.output)?;
+            (_, None) if depth != Depth::Float || out_comps != Components::Rgba => {
+                let (row, row_i32) = converted_row(&req.output, out_comps)?;
                 // No larger than the float output, which `out_len` already sized.
                 out_converted = vec![0u8; row.checked_mul(req.output.height() as usize).ok_or("output too large")?];
                 (out_converted.as_mut_ptr() as usize, row_i32)
@@ -1216,7 +1223,7 @@ impl Host {
         let ob = req.output.bounds;
         images.push((
             "Output".to_string(),
-            ClipImage { data: out_addr, bounds: ob, rod: ob, row_bytes: out_row, render_scale: scale, depth, alpha: false, pixel_aspect: par },
+            ClipImage { data: out_addr, bounds: ob, rod: ob, row_bytes: out_row, render_scale: scale, depth, comps: out_comps, pixel_aspect: par },
         ));
 
         // (a retimer's Source image is the frame its source time shows, not the render time's)
@@ -1254,6 +1261,17 @@ impl Host {
                     (bounds, desc.row_bytes, fetched_owned.last()?.as_ptr().cast_mut(), bytes)
                 }
             };
+            let comps = layout(clip);
+            // A clip that isn't RGBA gets its channels alone, as the frames sent with the render.
+            if gpu.is_none() && comps != Components::Rgba {
+                // SAFETY: `bytes` bytes at `p` are readable: checked against the mapping by
+                // `range`, or against the length of the pixels handed over.
+                let src = unsafe { std::slice::from_raw_parts(p.cast_const(), bytes as usize) };
+                let (pixels, row) = depth::prepare(src, usize::try_from(row_bytes).ok()?, bounds, bounds, depth, comps).ok()?;
+                fetched_owned.push(pixels);
+                let data = fetched_owned.last()?.as_ptr() as usize;
+                return Some(ClipImage { data, bounds, rod: bounds, row_bytes: i32::try_from(row).ok()?, render_scale: scale, depth, comps, pixel_aspect: par });
+            }
             let data = match gpu {
                 Some(c) => {
                     let d = c.alloc(usize::try_from(bytes).ok()?).ok()?;
@@ -1273,7 +1291,7 @@ impl Host {
                 row_bytes: i32::try_from(row_bytes).ok()?,
                 render_scale: scale,
                 depth,
-                alpha: false,
+                comps,
                 pixel_aspect: par,
             })
         };
@@ -1348,13 +1366,17 @@ impl Host {
         // The output, written while imported GPU memory is still OpenCL's.
         let write_output = || -> Result<(), String> {
             let Some(src) = result? else {
-                if gpu.is_none() && depth != Depth::Float && !empty {
+                if gpu.is_none() && !out_converted.is_empty() && !empty {
                     let p = out_host.ok_or("output buffer missing")?;
                     let (w, h, dst_row) = size(&req.output)?;
                     // SAFETY: `p` points to `out_len` writable bytes (a blob we own or a checked
                     // shared range), and nothing else refers to them while the slice lives.
                     let dst = unsafe { std::slice::from_raw_parts_mut(p, out_len) };
-                    depth::decode(&out_converted, w, h, depth, dst, dst_row)?;
+                    depth::decode(&out_converted, w, h, depth, out_comps, dst, dst_row)?;
+                    // RGB comes out opaque: what lies outside the window stays transparent.
+                    if out_comps == Components::Rgb {
+                        region::clear_outside(dst, dst_row, req.output.bounds, window);
+                    }
                 }
                 return Ok(());
             };
@@ -1654,16 +1676,21 @@ fn render_actions(
     Ok(None)
 }
 
+/// The channels each clip's images have, by clip name.
+fn clip_components(effect: &Effect) -> HashMap<String, Components> {
+    lock(&effect.clips).iter().map(|c| (c.name.clone(), c.components())).collect()
+}
+
 /// Asks for clip preferences (at creation, and when an input is connected or disconnected),
-/// offering RGBA at the plug-in's depth, or alpha alone on clips that only take alpha. A plug-in
-/// may ask for alpha alone on an input that takes both (a mask); FilmCraft then sends the alpha
-/// channel. Other answers are logged (FilmCraft has no other layout to give).
+/// offering RGBA at the plug-in's depth, or RGB or alpha alone on clips that don't take RGBA.
+/// A plug-in may ask for any of these that the clip takes (alpha alone on an input only: a mask);
+/// FilmCraft then sends those channels, and an RGB output comes out opaque. Other answers are logged (FilmCraft has no other layout to give).
 fn clip_preferences(entry: OfxPluginEntryPoint, effect: &Effect, depth: Depth, par: f64) {
     let out = PropertySet::new();
     let supported = |c: &crate::objects::Clip| c.props.strings("OfxImageEffectPropSupportedComponents");
+    let default = |c: &crate::objects::Clip| crate::objects::default_components(c.name == "Output", &supported(c));
     for c in lock(&effect.clips).iter() {
-        let only_alpha = c.name != "Output" && crate::objects::only_alpha(&supported(c));
-        out.set_str(&format!("OfxImageClipPropComponents_{}", c.name), if only_alpha { "OfxImageComponentAlpha" } else { "OfxImageComponentRGBA" });
+        out.set_str(&format!("OfxImageClipPropComponents_{}", c.name), default(c).ofx_name());
         out.set_str(&format!("OfxImageClipPropDepth_{}", c.name), depth.ofx_name());
         out.set_double(&format!("OfxImageClipPropPAR_{}", c.name), par);
     }
@@ -1676,11 +1703,15 @@ fn clip_preferences(entry: OfxPluginEntryPoint, effect: &Effect, depth: Depth, p
     for c in lock(&effect.clips).iter() {
         let comp = out.string(&format!("OfxImageClipPropComponents_{}", c.name)).unwrap_or_default();
         let list = supported(c);
-        let takes_alpha = list.iter().any(|s| s == "OfxImageComponentAlpha");
-        let alpha = c.name != "Output" && (crate::objects::only_alpha(&list) || (ok(status) && takes_alpha && comp == "OfxImageComponentAlpha"));
-        c.set_alpha(alpha);
-        if ok(status) && !comp.is_empty() && comp != "OfxImageComponentRGBA" && !(alpha && comp == "OfxImageComponentAlpha") {
-            log::warn!("clip {} prefers {comp}; FilmCraft sends {}", c.name, if alpha { "alpha" } else { "RGBA" });
+        // The plug-in's choice, when the clip takes it (an output is never alpha alone).
+        let asked = [Components::Rgba, Components::Rgb, Components::Alpha]
+            .into_iter()
+            .find(|k| ok(status) && comp == k.ofx_name() && list.contains(&comp))
+            .filter(|k| !(c.name == "Output" && *k == Components::Alpha));
+        let comps = asked.unwrap_or_else(|| default(c));
+        c.set_components(comps);
+        if ok(status) && !comp.is_empty() && comp != comps.ofx_name() {
+            log::warn!("clip {} prefers {comp}; FilmCraft sends {}", c.name, comps.ofx_name());
         }
         let wants_par = out.doubles(&format!("OfxImageClipPropPAR_{}", c.name)).first().copied().unwrap_or(par);
         if ok(status) && (wants_par - par).abs() > 1e-6 {
@@ -1739,7 +1770,7 @@ fn colour_render_setup(entry: OfxPluginEntryPoint, effect: &Effect, colour: &Ren
             continue;
         }
         // OFX: colour management is off on masks and on clips that get alpha alone
-        let managed = !c.is_alpha() && c.props.int("OfxImageClipPropIsMask") != Some(1);
+        let managed = c.components() != Components::Alpha && c.props.int("OfxImageClipPropIsMask") != Some(1);
         match colour.clips.get(&c.name).and_then(|s| sane_colourspace(s)).filter(|_| managed) {
             Some(cs) => {
                 c.props.set_str("OfxImageClipPropColourspace", cs);
