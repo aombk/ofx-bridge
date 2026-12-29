@@ -80,6 +80,8 @@ struct Instance {
     /// `kOfxActionOpenGLContextAttached`: not yet sent (0), sent (1), refused (2: the instance
     /// never renders with OpenGL).
     gl_attached: std::cell::Cell<u8>,
+    /// No values of the app's reached it yet: it holds the plug-in's defaults.
+    fresh: std::cell::Cell<bool>,
 }
 
 /// What a render produced besides the picture.
@@ -523,7 +525,9 @@ impl Host {
         self.next_instance = self.next_instance.saturating_add(1);
         let pixel_aspect = std::cell::Cell::new(par);
         let gl_attached = std::cell::Cell::new(0);
-        self.instances.insert(id, Instance { plugin: key, effect, project, interact: None, param_interacts: HashMap::new(), pixel_aspect, gl_attached });
+        let fresh = std::cell::Cell::new(true);
+        self.instances
+            .insert(id, Instance { plugin: key, effect, project, interact: None, param_interacts: HashMap::new(), pixel_aspect, gl_attached, fresh });
         Ok((id, domain))
     }
 
@@ -547,7 +551,7 @@ impl Host {
         let _times = animation::Scope::begin(time);
         let changed = set_params(&inst.effect, values);
         set_keys(&inst.effect, keys, self.any_time);
-        instance_changed(plugin.entry, &inst.effect, &changed, time, [1.0, 1.0], USER_EDITED);
+        report_edits(plugin.entry, inst, &changed, &[], time, [1.0, 1.0]);
         let before = param_snapshot(&inst.effect);
         // (keyframes it sets here are its own state at that time, not edits: the value now goes)
         let status = call(plugin.entry, "OfxActionSyncPrivateData", inst.effect.handle(), None, None);
@@ -626,7 +630,7 @@ impl Host {
         let _times = animation::Scope::begin(req.time);
         let changed = set_params(&inst.effect, &req.params);
         set_keys(&inst.effect, &req.keys, self.any_time);
-        instance_changed(main, &inst.effect, &changed, req.time, [1.0, 1.0], USER_EDITED);
+        report_edits(main, inst, &changed, &[], req.time, [1.0, 1.0]);
         if inst.interact.is_none() {
             let interact = Interact::new(Some(&inst.effect));
             let status = call(entry, "OfxActionCreateInstance", interact.handle(), None, None);
@@ -702,7 +706,7 @@ impl Host {
         let _times = animation::Scope::begin(req.time);
         let changed = set_params(&inst.effect, &req.params);
         set_keys(&inst.effect, &req.keys, self.any_time);
-        instance_changed(main, &inst.effect, &changed, req.time, [1.0, 1.0], USER_EDITED);
+        report_edits(main, inst, &changed, &[], req.time, [1.0, 1.0]);
         if !inst.param_interacts.contains_key(&req.param) {
             if inst.param_interacts.len() >= MAX_PARAM_INTERACTS {
                 return Err(format!("{name}: too many parameter interacts"));
@@ -770,7 +774,7 @@ impl Host {
         set_keys(&inst.effect, keys, self.any_time);
         // FilmCraft's own edits first, so the plug-in reacts to the button with current values.
         let (timed, edited): (Vec<String>, Vec<String>) = changed.into_iter().partition(|n| time_changed.contains(n));
-        instance_changed(plugin.entry, &inst.effect, &edited, time, scale, USER_EDITED);
+        report_edits(plugin.entry, inst, &edited, &timed, time, scale);
         instance_changed(plugin.entry, &inst.effect, &timed, time, scale, TIME_CHANGED);
         let before = param_snapshot(&inst.effect);
         suites::record_key_ops();
@@ -998,7 +1002,7 @@ impl Host {
             changed.into_iter().partition(|n| req.keys.contains_key(n) || moved == Some(n.as_str()) || req.time_changed.contains(n));
         let before = param_snapshot(&inst.effect);
         suites::record_key_ops();
-        instance_changed(plugin.entry, &inst.effect, &edited, req.time, req.render_scale, USER_EDITED);
+        report_edits(plugin.entry, inst, &edited, &timed, req.time, req.render_scale);
         let key_ops = suites::take_key_ops();
         let plugin_changed = unkeyed(diff(&before, param_snapshot(&inst.effect)), &key_ops);
         instance_changed(plugin.entry, &inst.effect, &timed, req.time, req.render_scale, TIME_CHANGED);
@@ -2132,6 +2136,26 @@ fn instance_changed(entry: OfxPluginEntryPoint, effect: &Effect, names: &[String
     report_changes(entry, effect, names, "OfxTypeParameter", time, scale, reason);
 }
 
+/// Tells the plug-in about the app's edits (`edited`; `timed` are the values that moved with
+/// time, reported by the caller). The first values of an instance are those of a project that was
+/// opened, not one edit after another: a plug-in that answers one of them by setting others
+/// (a keyer that derives its range from the key colour) doesn't replace what the app sent.
+/// Values the app left at their defaults may still follow.
+fn report_edits(entry: OfxPluginEntryPoint, inst: &Instance, edited: &[String], timed: &[String], time: f64, scale: [f64; 2]) {
+    let effect = &inst.effect;
+    if !inst.fresh.replace(false) {
+        instance_changed(entry, effect, edited, time, scale, USER_EDITED);
+        return;
+    }
+    let mut sent = param_snapshot(effect);
+    sent.retain(|name, _| edited.contains(name) || timed.contains(name));
+    instance_changed(entry, effect, edited, time, scale, USER_EDITED);
+    // The plug-in hears of the values put back, once: its answer may set them again.
+    let back = set_params(effect, &sent);
+    instance_changed(entry, effect, &back, time, scale, USER_EDITED);
+    set_params(effect, &sent);
+}
+
 /// `kOfxActionInstanceChanged` for parameters or clips (`kind`: `OfxTypeParameter`,
 /// `OfxTypeClip`), as user edits.
 fn report_changes(entry: OfxPluginEntryPoint, effect: &Effect, names: &[String], kind: &str, time: f64, scale: [f64; 2], reason: &str) {
@@ -2530,6 +2554,7 @@ mod tests {
         plugin.define_clip("Source");
         plugin.define_clip("Output");
         plugin.params.define("OfxParamTypeInteger", "value").expect("a new parameter");
+        plugin.params.define("OfxParamTypeInteger", "derived").expect("a new parameter");
         let who = Ident { id: "test", major: 1, minor: 0 };
         let plugin = describe_in_context(entry, who, &plugin, &[], "OfxImageEffectContextFilter", "Filter").expect("described");
         let mut host = Host::with_gpu_spec("cpu");
@@ -2570,6 +2595,65 @@ mod tests {
         assert_eq!(host.frames_needed(id, 10.0).expect("frames")["Source"], [[10.0, 10.0]], "the instance keeps its own value");
     }
 
+    /// Sets `derived` to ten times `value` whenever `value` is edited.
+    extern "C" fn derives(action: *const std::ffi::c_char, effect: *const c_void, args: OfxPropertySetHandle, _: OfxPropertySetHandle) -> OfxStatus {
+        if is(action, "OfxActionInstanceChanged")
+            && let (Some(e), Some(args)) = (Effect::from_handle(effect), PropertySet::from_handle(args))
+            && args.string("OfxPropName").as_deref() == Some("value")
+        {
+            let v = i64::from(value(e)) * 10;
+            set_params(e, &BTreeMap::from([("derived".to_string(), ParamValue::Int(vec![v]))]));
+        }
+        if is(action, "OfxImageEffectActionRender") { kOfxStatOK } else { kOfxStatReplyDefault }
+    }
+
+    #[test]
+    fn a_new_instance_keeps_the_values_it_is_opened_with() {
+        let (_guard, mut host, opened) = host_with(derives, Depth::Float);
+        let project = ProjectInfo { width: 2, height: 2, pixel_aspect: 1.0, frame_rate: 25.0, duration: 100.0 };
+        let (untouched, _) = host.create_instance("test", "Filter", project, None).expect("an instance");
+        let derived = |host: &Host, id: u64| param_snapshot(&host.instances[&id].effect)["derived"].clone();
+        let source = [floats(&[0.0; 16])];
+
+        let mut saved = request(opened, 3);
+        saved.params.insert("derived".into(), ParamValue::Int(vec![7]));
+        host.render(&saved, &source).expect("a render");
+        assert_eq!(derived(&host, opened), ParamValue::Int(vec![7]), "the project's value, not the plug-in's answer to the other");
+
+        host.render(&request(opened, 4), &source).expect("a render");
+        assert_eq!(derived(&host, opened), ParamValue::Int(vec![40]), "an edit afterwards: the plug-in answers it");
+
+        let mut saved = request(untouched, 3);
+        saved.params.insert("derived".into(), ParamValue::Int(vec![0]));
+        host.render(&saved, &source).expect("a render");
+        assert_eq!(derived(&host, untouched), ParamValue::Int(vec![30]), "a value left at its default follows");
+    }
+
+    fn floats(v: &[f32]) -> Vec<u8> {
+        v.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    /// A render of the 2 x 2 picture at frame 10, whose Source is blob 0.
+    fn request(id: u64, value: i64) -> RenderRequest {
+        let image = ImageDesc::packed([0, 0, 2, 2], ImageMemory::Blob { index: 0 });
+        RenderRequest {
+            instance: id,
+            time: 10.0,
+            render_scale: [1.0, 1.0],
+            window: [0, 0, 2, 2],
+            params: BTreeMap::from([("value".to_string(), ParamValue::Int(vec![value]))]),
+            keys: BTreeMap::new(),
+            inputs: BTreeMap::from([("Source".to_string(), image.clone())]),
+            other_frames: Vec::new(),
+            output: image,
+            gpu: None,
+            pixel_aspect: 1.0,
+            colour: None,
+            input_time: None,
+            status: None,
+            time_changed: Vec::new(),
+        }
+    }
     #[test]
     fn instances_need_a_described_plug_in_and_context() {
         // (no GPU APIs opened: `Host::new` would)
