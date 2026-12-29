@@ -56,6 +56,12 @@ impl Geometry {
         [(p[0] - self.origin[0]) / self.scale, self.layer[1] - (p[1] - self.origin[1]) / self.scale]
     }
 
+    /// A size or offset that arrived as a point, in OFX canonical coordinates: layer pixels,
+    /// measured as EffectCraft measures it, so y isn't turned.
+    pub fn size(&self, p: [f64; 2]) -> [f64; 2] {
+        [(p[0] - self.origin[0]) / self.scale, (p[1] - self.origin[1]) / self.scale]
+    }
+
     pub fn pixels(&self) -> usize {
         self.width as usize * self.height as usize
     }
