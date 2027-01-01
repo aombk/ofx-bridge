@@ -327,11 +327,21 @@ fn describe_in_child(binary: &Path) -> Description {
             break None;
         }
     };
+    // The pipe closed without a description: the child is ending, so its exit says why (a crash
+    // is not "took too long").
+    let ending = Instant::now();
+    while exited.is_none() && line.as_ref().is_some_and(Vec::is_empty) && ending.elapsed() < Duration::from_secs(2) {
+        match child.try_wait() {
+            Ok(Some(status)) => exited = Some((status, Instant::now())),
+            _ => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
     let _ = child.kill();
     let _ = child.wait();
     match (line, exited) {
         (Some(line), _) if !line.is_empty() => serde_json::from_slice::<Description>(&line).unwrap_or_else(|e| failed(format!("bad description: {e}"))),
         (_, Some((status, _))) => failed(format!("the plug-in stopped the describing helper ({status})")),
+        (Some(_), None) => failed("the describing helper ended without a description".into()),
         _ => failed(format!("describing took longer than {} s", DESCRIBE_TIMEOUT.as_secs())),
     }
 }
@@ -366,4 +376,16 @@ pub fn describe_main(binary: &str) -> i32 {
         }
     }
     if ok { 0 } else { 1 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_describing_helper_that_ends_early_is_not_a_timeout() {
+        // the copy of this program is the test program here, which refuses `--describe` and exits
+        let error = describe_in_child(Path::new("none.ofx")).error.unwrap_or_default();
+        assert!(error.starts_with("the plug-in stopped the describing helper"), "{error}");
+    }
 }
