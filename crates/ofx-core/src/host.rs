@@ -1047,11 +1047,15 @@ impl Host {
         let names: Vec<String> = req.inputs.keys().cloned().collect();
         let rois =
             if empty { HashMap::new() } else { regions_of_interest(plugin.entry, &inst.effect, req.time, scale, region::to_canonical(window, geo), &names) };
+        // Only the helper's own conversion, in host memory, makes RGB pictures. Pictures in GPU
+        // memory go to the plug-in as FilmCraft made them: RGBA, and the clips say so.
+        let pictures = || req.inputs.values().chain(req.other_frames.iter().map(|f| &f.image)).chain(std::iter::once(&req.output));
+        let _rgba = pictures().any(|d| matches!(d.memory, ImageMemory::Gpu(_))).then(|| RgbaClips::begin(&inst.effect));
         let layouts = clip_components(&inst.effect);
         let layout = |clip: &str| layouts.get(clip).copied().unwrap_or(Components::Rgba);
         let out_comps = layout("Output");
         let rgb = layouts.values().any(|c| *c == Components::Rgb);
-        // Plug-ins that don't take float pictures, or take RGB ones, render on the CPU, where the
+        // Plug-ins that don't take float pictures, or get RGB ones, render on the CPU, where the
         // helper converts.
         let api = req.gpu.filter(|api| depth == Depth::Float && !rgb && plugin.info.gpu.get(api).is_some_and(|s| s.available()));
         let gpu = match api {
@@ -1679,6 +1683,31 @@ fn render_actions(
 /// The channels each clip's images have, by clip name.
 fn clip_components(effect: &Effect) -> HashMap<String, Components> {
     lock(&effect.clips).iter().map(|c| (c.name.clone(), c.components())).collect()
+}
+
+/// The RGB clips of an instance, given RGBA until this is dropped.
+struct RgbaClips<'a> {
+    effect: &'a Effect,
+    rgb: Vec<String>,
+}
+
+impl<'a> RgbaClips<'a> {
+    fn begin(effect: &'a Effect) -> Self {
+        let mut rgb = Vec::new();
+        for c in lock(&effect.clips).iter().filter(|c| c.components() == Components::Rgb) {
+            c.set_components(Components::Rgba);
+            rgb.push(c.name.clone());
+        }
+        RgbaClips { effect, rgb }
+    }
+}
+
+impl Drop for RgbaClips<'_> {
+    fn drop(&mut self) {
+        for c in lock(&self.effect.clips).iter().filter(|c| self.rgb.contains(&c.name)) {
+            c.set_components(Components::Rgb);
+        }
+    }
 }
 
 /// Asks for clip preferences (at creation, and when an input is connected or disconnected),
@@ -2536,6 +2565,24 @@ mod tests {
         assert_eq!(parse_gpu_apis("noimport"), (true, true, true, false));
         assert_eq!(parse_gpu_apis("opengl,noimport"), (false, false, true, false));
         assert_eq!(parse_gpu_apis("vulkan"), (true, true, true, true), "unknown names open everything");
+    }
+
+    #[test]
+    fn rgb_clips_take_rgba_for_a_render_from_gpu_memory() {
+        let effect = Effect::descriptor("");
+        for (name, comps) in [("Output", Components::Rgb), ("Source", Components::Rgb), ("Matte", Components::Alpha)] {
+            effect.define_clip(name);
+            if let Some(c) = lock(&effect.clips).iter().find(|c| c.name == name) {
+                c.set_components(comps);
+            }
+        }
+        let shown = || -> Vec<String> { lock(&effect.clips).iter().filter_map(|c| c.props.string("OfxImageEffectPropComponents")).collect() };
+        let (rgb, rgba, alpha) = ("OfxImageComponentRGB", "OfxImageComponentRGBA", "OfxImageComponentAlpha");
+        let during = RgbaClips::begin(&effect);
+        assert_eq!(shown(), [rgba, rgba, alpha]);
+        assert!(!clip_components(&effect).values().any(|c| *c == Components::Rgb));
+        drop(during);
+        assert_eq!(shown(), [rgb, rgb, alpha], "renders from host memory get RGB again");
     }
 
     #[test]
