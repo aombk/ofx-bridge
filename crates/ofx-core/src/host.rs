@@ -1359,14 +1359,44 @@ impl Host {
         let identity = matches!(result, Ok(Some(_)));
         // An identity output is that input, in its colourspace.
         let output_colourspace = match (&result, output_colourspace) {
-            (Ok(Some(clip)), Some(_)) => Some(clip_colourspace(&inst.effect, clip).unwrap_or_default()),
+            (Ok(Some((clip, _))), Some(_)) => Some(clip_colourspace(&inst.effect, clip).unwrap_or_default()),
             (_, cs) => cs,
         };
         let clear = window != req.window && !identity;
+        // The plug-in may say the output is another frame of that input (a frame hold, an
+        // offset): the app's picture of it, one sent already or asked for now. The input at hand
+        // stands in when the app has none.
+        let slipped: Option<(ImageDesc, Vec<u8>)> = match &result {
+            Ok(Some((clip, t))) if (t - input_time).abs() > 1e-3 && out_host.is_some() => {
+                let sent = req.other_frames.iter().find(|f| f.clip == *clip && (f.time - t).abs() < 1e-3 && !matches!(f.image.memory, ImageMemory::Gpu(_)));
+                match sent {
+                    Some(f) => Some((f.image.clone(), Vec::new())),
+                    None => match crate::frontend::ask_frame(clip, *t) {
+                        Some(crate::frontend::Frame::Pixels { bounds, pixels }) => {
+                            let desc = ImageDesc::packed(bounds, ImageMemory::Blob { index: 0 });
+                            desc.byte_len().is_some_and(|n| n <= pixels.len() as u64).then_some((desc, pixels))
+                        }
+                        Some(crate::frontend::Frame::Desc(desc)) => match &desc.memory {
+                            ImageMemory::Shared { name, len, offset } => Mapping::open(name, *len).ok().and_then(|m| {
+                                let n = desc.byte_len()?;
+                                let p = m.range(*offset, n)?;
+                                // SAFETY: `n` readable bytes at `p`, checked by `range`.
+                                let bytes = unsafe { std::slice::from_raw_parts(p.cast_const(), usize::try_from(n).ok()?) }.to_vec();
+                                Some((ImageDesc { memory: ImageMemory::Blob { index: 0 }, ..desc.clone() }, bytes))
+                            }),
+                            _ => None,
+                        },
+                        None => None,
+                    },
+                }
+            }
+            _ => None,
+        };
+        let from_host = slipped.is_some();
 
         // The output, written while imported GPU memory is still OpenCL's.
         let write_output = || -> Result<(), String> {
-            let Some(src) = result? else {
+            let Some((src, _)) = result? else {
                 if gpu.is_none() && depth != Depth::Float && !empty {
                     let p = out_host.ok_or("output buffer missing")?;
                     let (w, h, dst_row) = size(&req.output)?;
@@ -1380,12 +1410,17 @@ impl Host {
             // The plug-in says the output is this input unchanged: FilmCraft's picture, in its
             // place in the output (which may be larger), transparent around it.
             let input = images.iter().position(|(n, _)| *n == src).ok_or_else(|| format!("identity clip {src} has no image"))?;
-            let desc = req.inputs.get(&src).ok_or("identity input missing")?;
+            let desc = match &slipped {
+                Some((desc, _)) => desc,
+                None => req.inputs.get(&src).ok_or("identity input missing")?,
+            };
             let src_row = usize::try_from(desc.row_bytes).map_err(|_| "rows too long")?;
             let out_row = usize::try_from(req.output.row_bytes).map_err(|_| "rows too long")?;
-            let placed = if desc.bounds == req.output.bounds { None } else { region::Rect2d::placed(desc.bounds, src_row, req.output.bounds, out_row) };
+            // (copied whole when both are laid out alike, else row by row)
+            let alike = desc.bounds == req.output.bounds && src_row == out_row;
+            let placed = if alike { None } else { region::Rect2d::placed(desc.bounds, src_row, req.output.bounds, out_row) };
             match gpu {
-                Some(_) => {
+                Some(_) if !from_host => {
                     // (an input padded on the device: its import holds FilmCraft's picture)
                     let i = match pads.iter().find(|p| p.padded == input) {
                         Some(p) => imports.get(p.import),
@@ -1400,9 +1435,12 @@ impl Host {
                         None => o.copy_from(i)?,
                     }
                 }
-                None => {
+                _ => {
                     // Copied at float precision, whatever the plug-in's depth.
-                    let (from, len) = host_bytes(desc, "input")?;
+                    let (from, len) = match &slipped {
+                        Some((_, bytes)) if !bytes.is_empty() => (bytes.as_ptr().cast_mut(), bytes.len()),
+                        _ => host_bytes(desc, "input")?,
+                    };
                     if let Some(to) = out_host
                         && from != to
                     {
@@ -1446,7 +1484,9 @@ impl Host {
             written?;
             ended_imports?;
             ended?;
-            if let Some(p) = out_host {
+            if let Some(p) = out_host
+                && !from_host
+            {
                 let o = device.last().ok_or("output buffer missing")?;
                 // SAFETY: `p` points to `out_len` writable bytes (a blob we own or a checked
                 // shared range).
@@ -1587,8 +1627,8 @@ fn gl_usable(g: &Gl, entry: OfxPluginEntryPoint, inst: &Instance, req: &RenderRe
     }
 }
 
-/// `IsIdentity`, then begin-sequence, render and end-sequence. Returns the identity clip, if
-/// the plug-in reported one.
+/// `IsIdentity`, then begin-sequence, render and end-sequence. Returns the identity clip and
+/// the time of its frame to use, if the plug-in reported one.
 fn render_actions(
     entry: OfxPluginEntryPoint,
     effect: &Effect,
@@ -1596,7 +1636,7 @@ fn render_actions(
     window: [i32; 4],
     gpu: Option<Gpu<'_>>,
     gl_output: Option<u32>,
-) -> Result<Option<String>, String> {
+) -> Result<Option<(String, f64)>, String> {
     let h = effect.handle();
     let (cuda, opencl) = match gpu {
         Some(Gpu::Cuda(c)) => (Some(c), None),
@@ -1630,7 +1670,8 @@ fn render_actions(
     if call(entry, "OfxImageEffectActionIsIdentity", h, Some(&id_in), Some(&id_out)) == kOfxStatOK {
         let clip = id_out.string("OfxPropName").unwrap_or_default();
         if !clip.is_empty() {
-            return Ok(Some(clip));
+            let time = id_out.doubles("OfxPropTime").first().copied().filter(|t| t.is_finite()).unwrap_or(req.time);
+            return Ok(Some((clip, time)));
         }
     }
 
@@ -2637,6 +2678,61 @@ mod tests {
         saved.keys.insert("value".into(), vec![0.0, 20.0]);
         host.render(&saved, &source).expect("a render");
         assert_eq!(derived(&host, animated), ParamValue::Int(vec![7]), "the same when the other value has keyframes");
+    }
+
+    /// The app: frame `t` is filled with `t / 255`, handed over as pixels or in a shared region.
+    struct Film {
+        region: Option<Mapping>,
+    }
+
+    impl Film {
+        fn region() -> String {
+            format!("ofx-core-film-test-{}", std::process::id())
+        }
+    }
+
+    impl crate::Frontend for Film {
+        fn frame(&mut self, _clip: &str, t: f64) -> Option<crate::Frame> {
+            let (bounds, pixels) = ([0, 0, 2, 2], floats(&[t as f32 / 255.0; 16]));
+            let Some(region) = &self.region else { return Some(crate::Frame::Pixels { bounds, pixels }) };
+            region.bytes().copy_from_slice(&pixels);
+            Some(crate::Frame::Desc(ImageDesc::packed(bounds, ImageMemory::Shared { name: Film::region(), len: 64, offset: 0 })))
+        }
+        fn params(&mut self, _times: &[f64]) -> Option<Vec<BTreeMap<String, ParamValue>>> {
+            None
+        }
+    }
+
+    /// Its output is the Source `value` frames earlier.
+    extern "C" fn hold(action: *const std::ffi::c_char, effect: *const c_void, _: OfxPropertySetHandle, out: OfxPropertySetHandle) -> OfxStatus {
+        if is(action, "OfxImageEffectActionIsIdentity")
+            && let (Some(e), Some(out)) = (Effect::from_handle(effect), PropertySet::from_handle(out))
+        {
+            out.set_str("OfxPropName", "Source");
+            out.set_double("OfxPropTime", 10.0 - f64::from(value(e)));
+            return kOfxStatOK;
+        }
+        kOfxStatReplyDefault
+    }
+
+    #[test]
+    fn an_identity_shows_the_frame_the_plug_in_names() {
+        let (_guard, mut host, id) = host_with(hold, Depth::Float);
+        let source = [floats(&[10.0 / 255.0; 16])];
+        for region in [None, Some(Mapping::create(&Film::region(), 64).expect("a region"))] {
+            let mut app = Film { region };
+            let done = crate::with_frontend(&mut app, || host.render(&request(id, 3), &source)).expect("rendered");
+            assert_eq!(done.pixels, floats(&[7.0 / 255.0; 16]));
+            // the output's rows may be longer than the frame's
+            let mut req = request(id, 3);
+            req.output.row_bytes = 48;
+            let done = crate::with_frontend(&mut app, || host.render(&req, &source)).expect("rendered");
+            for row in done.pixels.chunks(48) {
+                assert_eq!(row[..32], floats(&[7.0 / 255.0; 8]));
+            }
+            let done = crate::with_frontend(&mut app, || host.render(&request(id, 0), &source)).expect("rendered");
+            assert_eq!(done.pixels, source[0], "the current frame");
+        }
     }
 
     fn floats(v: &[f32]) -> Vec<u8> {
