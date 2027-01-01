@@ -817,8 +817,18 @@ impl Host {
     /// `kOfxImageEffectActionGetFramesNeeded`: the frame ranges of each input clip (the render
     /// time alone when the plug-in doesn't say).
     pub fn frames_needed(&mut self, id: u64, time: f64) -> Result<BTreeMap<String, Vec<[f64; 2]>>, String> {
+        self.frames_needed_with(id, time, &BTreeMap::new())
+    }
+
+    /// [`Host::frames_needed`] with the app's values `params`, which the coming render brings. As
+    /// for [`Host::region`], they are set for the action alone.
+    pub fn frames_needed_with(&mut self, id: u64, time: f64, params: &BTreeMap<String, ParamValue>) -> Result<BTreeMap<String, Vec<[f64; 2]>>, String> {
         let inst = self.instances.get(&id).ok_or("no such instance")?;
         let plugin = self.plugins.get(&inst.plugin).ok_or("instance without plug-in")?;
+        let _times = animation::Scope::begin(time);
+        let saved: Vec<(ParamData, Vec<Vec<(f64, f64)>>)> =
+            lock(&inst.effect.params.params).iter().map(|p| (lock(&p.value).clone(), lock(&p.curves).clone())).collect();
+        set_params(&inst.effect, params);
         let inputs: Vec<String> = lock(&inst.effect.clips).iter().map(|c| c.name.clone()).filter(|n| n != "Output").collect();
         let in_args = PropertySet::new();
         in_args.set_double("OfxPropTime", time);
@@ -827,6 +837,10 @@ impl Host {
             out.set_doubles(&format!("OfxImageClipPropFrameRange_{c}"), &[time, time]);
         }
         let status = call(plugin.entry, "OfxImageEffectActionGetFramesNeeded", inst.effect.handle(), Some(&in_args), Some(&out));
+        for (p, (value, curves)) in lock(&inst.effect.params.params).iter().zip(saved) {
+            *lock(&p.value) = value;
+            *lock(&p.curves) = curves;
+        }
         let mut ranges = BTreeMap::new();
         for c in inputs {
             let v = if status == kOfxStatOK { out.doubles(&format!("OfxImageClipPropFrameRange_{c}")) } else { vec![time, time] };
@@ -2505,6 +2519,55 @@ mod tests {
         assert_eq!(parse_gpu_apis("noimport"), (true, true, true, false));
         assert_eq!(parse_gpu_apis("opengl,noimport"), (false, false, true, false));
         assert_eq!(parse_gpu_apis("vulkan"), (true, true, true, true), "unknown names open everything");
+    }
+
+    /// A filter with an integer parameter `value`, answered by `entry` in this program: a host
+    /// with an instance of it. Hold the guard until the test is over.
+    fn host_with(entry: OfxPluginEntryPoint, depth: Depth) -> (std::sync::MutexGuard<'static, ()>, Host, u64) {
+        let guard = lock(&animation::ONE_REQUEST);
+        let plugin = Effect::descriptor("");
+        plugin.props.set_strs("OfxImageEffectPropSupportedPixelDepths", &[depth.ofx_name()]);
+        plugin.define_clip("Source");
+        plugin.define_clip("Output");
+        plugin.params.define("OfxParamTypeInteger", "value").expect("a new parameter");
+        let who = Ident { id: "test", major: 1, minor: 0 };
+        let plugin = describe_in_context(entry, who, &plugin, &[], "OfxImageEffectContextFilter", "Filter").expect("described");
+        let mut host = Host::with_gpu_spec("cpu");
+        host.plugins.insert(("test".into(), "Filter".into()), plugin);
+        let project = ProjectInfo { width: 2, height: 2, pixel_aspect: 1.0, frame_rate: 25.0, duration: 100.0 };
+        let (id, _) = host.create_instance("test", "Filter", project, None).expect("an instance");
+        (guard, host, id)
+    }
+
+    /// The parameter `value` as the plug-in reads it.
+    fn value(effect: &Effect) -> i32 {
+        lock(&effect.params.params).iter().find_map(|p| if let ParamData::Ints(v) = &*lock(&p.value) { v.first().copied() } else { None }).unwrap_or(-1)
+    }
+
+    /// Whether the host calls the action `name`.
+    fn is(action: *const std::ffi::c_char, name: &str) -> bool {
+        // SAFETY: `call` passes a NUL-terminated string.
+        unsafe { crate::props::c_str(action) == Some(name) }
+    }
+
+    /// Reads as many frames on each side as `value` says.
+    extern "C" fn window(action: *const std::ffi::c_char, effect: *const c_void, _: OfxPropertySetHandle, out: OfxPropertySetHandle) -> OfxStatus {
+        if is(action, "OfxImageEffectActionGetFramesNeeded")
+            && let (Some(e), Some(out)) = (Effect::from_handle(effect), PropertySet::from_handle(out))
+        {
+            let n = f64::from(value(e));
+            out.set_doubles("OfxImageClipPropFrameRange_Source", &[10.0 - n, 10.0 + n]);
+            return kOfxStatOK;
+        }
+        kOfxStatReplyDefault
+    }
+
+    #[test]
+    fn frames_needed_are_those_of_the_values_given() {
+        let (_guard, mut host, id) = host_with(window, Depth::Float);
+        let three = BTreeMap::from([("value".to_string(), ParamValue::Int(vec![3]))]);
+        assert_eq!(host.frames_needed_with(id, 10.0, &three).expect("frames")["Source"], [[7.0, 13.0]]);
+        assert_eq!(host.frames_needed(id, 10.0).expect("frames")["Source"], [[10.0, 10.0]], "the instance keeps its own value");
     }
 
     #[test]
