@@ -256,7 +256,8 @@ pub fn host(cuda: bool, opencl: bool, opengl: bool) -> *const OfxHost {
         p.set_int("OfxParamHostPropSupportsChoiceAnimation", 0);
         p.set_int("OfxParamHostPropSupportsStrChoiceAnimation", 0);
         p.set_int("OfxParamHostPropSupportsBooleanAnimation", 0);
-        p.set_int("OfxParamHostPropSupportsStrChoice", 1);
+        // (not shown by any front-end yet: plug-ins then offer another control, or none)
+        p.set_int("OfxParamHostPropSupportsStrChoice", 0);
         // curves animate: a keyframe holds one set of control points
         p.set_int("OfxParamHostPropSupportsParametricAnimation", 1);
         p.set_int("OfxParamHostPropMaxParameters", -1);
