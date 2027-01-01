@@ -166,16 +166,24 @@ impl Bridge {
     }
 
     /// The OFX instance for EffectCraft's instance `key`, created (or created again, for
-    /// another layer size or frame rate) as needed. `fps` / `duration` `None`: unknown (kept).
+    /// another layer size or frame rate) as needed; another length is set on the one there is.
+    /// `fps` / `duration` `None`: unknown (kept).
     fn instance(&mut self, def: &EffectDef, key: u64, layer: [f64; 2], fps: Option<f64>, duration: Option<f64>) -> Result<u64, String> {
         let width = layer[0].round().clamp(1.0, 1e6) as u32;
         let height = layer[1].round().clamp(1.0, 1e6) as u32;
-        if let Some(i) = self.instances.get(&key)
+        if let Some(i) = self.instances.get_mut(&key)
             && i.effect == def.described.manifest.id
             && i.project.width == width
             && i.project.height == height
             && fps.is_none_or(|f| (f - i.project.frame_rate).abs() < 1e-6)
         {
+            // (a padding request comes first and doesn't know the length)
+            if let (Some(d), Some(h)) = (duration, self.host.as_mut())
+                && (d - i.project.duration).abs() > 1e-6
+            {
+                h.set_duration(i.ofx, d)?;
+                i.project.duration = d;
+            }
             return Ok(i.ofx);
         }
         let old = self.instances.remove(&key);
