@@ -129,6 +129,37 @@ pub fn f16_to_f32(h: u16) -> f32 {
     }
 }
 
+/// The channels of a picture as a plug-in takes or draws it. FilmCraft's own are RGBA.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Components {
+    Rgba,
+    Rgb,
+    Alpha,
+}
+
+impl Components {
+    pub fn ofx_name(self) -> &'static str {
+        match self {
+            Components::Rgba => "OfxImageComponentRGBA",
+            Components::Rgb => "OfxImageComponentRGB",
+            Components::Alpha => "OfxImageComponentAlpha",
+        }
+    }
+
+    /// Which channels of an RGBA pixel these are.
+    fn channels(self) -> &'static [usize] {
+        match self {
+            Components::Rgba => &[0, 1, 2, 3],
+            Components::Rgb => &[0, 1, 2],
+            Components::Alpha => &[3],
+        }
+    }
+
+    pub fn count(self) -> usize {
+        self.channels().len()
+    }
+}
+
 /// Converts `width × height` RGBA f32 pixels (rows `src_row` bytes apart, little-endian) to
 /// `depth`, tightly packed. Errors when `src` is too short for the size.
 pub fn encode(src: &[u8], src_row: usize, width: usize, height: usize, depth: Depth) -> Result<Vec<u8>, String> {
@@ -160,14 +191,13 @@ pub const MAX_PREPARED_BYTES: usize = 1 << 30;
 
 /// A float RGBA picture as the plug-in takes it: `src` (rows `src_row` bytes apart) covers
 /// `src_bounds`; the result covers `bounds`, transparent where `src` has no pixels, at `depth`,
-/// RGBA or alpha alone, rows tightly packed. Returns the bytes and the row length.
-pub fn prepare(src: &[u8], src_row: usize, src_bounds: [i32; 4], bounds: [i32; 4], depth: Depth, alpha: bool) -> Result<(Vec<u8>, usize), String> {
+/// with the channels of `comps`, rows tightly packed. Returns the bytes and the row length.
+pub fn prepare(src: &[u8], src_row: usize, src_bounds: [i32; 4], bounds: [i32; 4], depth: Depth, comps: Components) -> Result<(Vec<u8>, usize), String> {
     let span = |b: [i32; 4], i: usize| usize::try_from(i64::from(b[i + 2]) - i64::from(b[i])).unwrap_or(0);
     let (sw, sh) = (span(src_bounds, 0), span(src_bounds, 1));
     let (w, h) = (span(bounds, 0), span(bounds, 1));
     check_len(src.len(), src_row, sw.checked_mul(16).ok_or("picture too large")?, sh, "input")?;
-    let comps = if alpha { 1 } else { 4 };
-    let px = comps * depth.component_bytes();
+    let px = comps.count() * depth.component_bytes();
     let row = w.checked_mul(px).ok_or("picture too large")?;
     let len = row.checked_mul(h).filter(|n| *n <= MAX_PREPARED_BYTES).ok_or("picture too large")?;
     let mut out = vec![0u8; len];
@@ -190,8 +220,7 @@ pub fn prepare(src: &[u8], src_row: usize, src_bounds: [i32; 4], bounds: [i32; 4
         let Some(dst) = dst.get_mut(dx * px..(dx + cols) * px) else { return Err("output too short".into()) };
         for (d, p) in dst.chunks_exact_mut(px).zip(line.as_chunks::<16>().0) {
             let v = |c: usize| f32::from_le_bytes([p[c * 4], p[c * 4 + 1], p[c * 4 + 2], p[c * 4 + 3]]);
-            let channels: &[usize] = if alpha { &[3] } else { &[0, 1, 2, 3] };
-            for (k, c) in channels.iter().enumerate() {
+            for (k, c) in comps.channels().iter().enumerate() {
                 let x = v(*c);
                 match depth {
                     Depth::Float => d[k * 4..k * 4 + 4].copy_from_slice(&(if x.is_nan() { 0.0 } else { x }).to_le_bytes()),
@@ -206,9 +235,10 @@ pub fn prepare(src: &[u8], src_row: usize, src_bounds: [i32; 4], bounds: [i32; 4
 }
 
 /// Converts tightly packed `depth` pixels back to RGBA f32 in `dst` (rows `dst_row` bytes
-/// apart). Errors when either buffer is too short.
-pub fn decode(src: &[u8], width: usize, height: usize, depth: Depth, dst: &mut [u8], dst_row: usize) -> Result<(), String> {
-    let in_row = width.checked_mul(depth.pixel_bytes()).ok_or("picture too large")?;
+/// apart). RGB pixels come out opaque. Errors when either buffer is too short.
+pub fn decode(src: &[u8], width: usize, height: usize, depth: Depth, comps: Components, dst: &mut [u8], dst_row: usize) -> Result<(), String> {
+    let px = comps.count().checked_mul(depth.component_bytes()).ok_or("picture too large")?;
+    let in_row = width.checked_mul(px).ok_or("picture too large")?;
     let out_row = width.checked_mul(16).ok_or("picture too large")?;
     check_len(src.len(), in_row, in_row, height, "plug-in output")?;
     check_len(dst.len(), dst_row, out_row, height, "output")?;
@@ -218,6 +248,22 @@ pub fn decode(src: &[u8], width: usize, height: usize, depth: Depth, dst: &mut [
     for (y, line) in src.chunks_exact(in_row).take(height).enumerate() {
         let start = y.saturating_mul(dst_row);
         let Some(out) = dst.get_mut(start..start.saturating_add(out_row)) else { return Err("output too short".into()) };
+        if comps != Components::Rgba {
+            for (d, s) in out.as_chunks_mut::<16>().0.iter_mut().zip(line.chunks_exact(px)) {
+                let mut v = [0.0, 0.0, 0.0, 1.0f32];
+                for (c, b) in comps.channels().iter().zip(s.chunks_exact(depth.component_bytes())) {
+                    v[*c] = match (depth, b) {
+                        (Depth::Float, &[a, b, c, d]) => f32::from_le_bytes([a, b, c, d]),
+                        (Depth::Half, &[a, b]) => f16_to_f32(u16::from_le_bytes([a, b])),
+                        (Depth::Short, &[a, b]) => u16_to_f32(u16::from_le_bytes([a, b])),
+                        (Depth::Byte, &[a]) => u8_to_f32(a),
+                        _ => 0.0,
+                    };
+                }
+                d.as_chunks_mut::<4>().0.iter_mut().zip(v).for_each(|(d, v)| *d = v.to_le_bytes());
+            }
+            continue;
+        }
         let pixels = out.as_chunks_mut::<4>().0.iter_mut();
         match depth {
             Depth::Float => out.copy_from_slice(line),
@@ -329,7 +375,7 @@ mod tests {
             let packed = encode(&src, 24, 1, 2, depth).unwrap();
             assert_eq!(packed.len(), 2 * depth.pixel_bytes());
             let mut out = vec![0xFFu8; 24 * 2];
-            decode(&packed, 1, 2, depth, &mut out, 24).unwrap();
+            decode(&packed, 1, 2, depth, Components::Rgba, &mut out, 24).unwrap();
             let row0 = unfloats(&out[..16]);
             let row1 = unfloats(&out[24..40]);
             let tol = match depth {
@@ -355,23 +401,37 @@ mod tests {
     fn prepared_inputs_are_padded_and_take_alpha_alone() {
         // A 2x1 picture at (0, 0); the plug-in asks for (-1, -1)..(3, 1).
         let src = floats(&[0.1, 0.2, 0.3, 0.5, 0.6, 0.7, 0.8, 1.0]);
-        let (rgba, row) = prepare(&src, 32, [0, 0, 2, 1], [-1, -1, 3, 1], Depth::Float, false).unwrap();
+        let (rgba, row) = prepare(&src, 32, [0, 0, 2, 1], [-1, -1, 3, 1], Depth::Float, Components::Rgba).unwrap();
         assert_eq!(row, 4 * 16);
         let v = unfloats(&rgba);
         assert!(v[..16].iter().all(|x| *x == 0.0), "the row below the picture is transparent");
         assert_eq!(&v[16..20], &[0.0; 4], "left of the picture");
         assert_eq!(&v[20..28], &[0.1, 0.2, 0.3, 0.5, 0.6, 0.7, 0.8, 1.0]);
         assert_eq!(&v[28..32], &[0.0; 4], "right of the picture");
-        let (a, row) = prepare(&src, 32, [0, 0, 2, 1], [0, 0, 2, 1], Depth::Byte, true).unwrap();
+        let (a, row) = prepare(&src, 32, [0, 0, 2, 1], [0, 0, 2, 1], Depth::Byte, Components::Alpha).unwrap();
         assert_eq!((a, row), (vec![128, 255], 2));
-        let (a, _) = prepare(&src, 32, [0, 0, 2, 1], [1, 0, 2, 1], Depth::Float, true).unwrap();
+        let (a, _) = prepare(&src, 32, [0, 0, 2, 1], [1, 0, 2, 1], Depth::Float, Components::Alpha).unwrap();
         assert_eq!(unfloats(&a), vec![1.0], "a region inside the picture");
         // Disjoint, empty and hostile regions.
-        let (a, _) = prepare(&src, 32, [0, 0, 2, 1], [10, 10, 12, 11], Depth::Half, false).unwrap();
+        let (a, _) = prepare(&src, 32, [0, 0, 2, 1], [10, 10, 12, 11], Depth::Half, Components::Rgba).unwrap();
         assert!(a.iter().all(|b| *b == 0));
-        assert!(prepare(&src, 32, [0, 0, 2, 1], [5, 5, 5, 5], Depth::Float, false).unwrap().0.is_empty());
-        assert!(prepare(&src, 32, [0, 0, 2, 1], [i32::MIN, i32::MIN, i32::MAX, i32::MAX], Depth::Float, false).is_err());
-        assert!(prepare(&src[..20], 32, [0, 0, 2, 1], [0, 0, 2, 1], Depth::Float, false).is_err());
+        assert!(prepare(&src, 32, [0, 0, 2, 1], [5, 5, 5, 5], Depth::Float, Components::Rgba).unwrap().0.is_empty());
+        assert!(prepare(&src, 32, [0, 0, 2, 1], [i32::MIN, i32::MIN, i32::MAX, i32::MAX], Depth::Float, Components::Rgba).is_err());
+        assert!(prepare(&src[..20], 32, [0, 0, 2, 1], [0, 0, 2, 1], Depth::Float, Components::Rgba).is_err());
+    }
+
+    #[test]
+    fn rgb_drops_alpha_on_the_way_in_and_is_opaque_on_the_way_out() {
+        let src = floats(&[0.0, 0.2, 1.0, 0.5, 1.0, 0.4, 0.0, 0.0]);
+        for depth in [Depth::Float, Depth::Half, Depth::Short, Depth::Byte] {
+            let (rgb, row) = prepare(&src, 32, [0, 0, 2, 1], [0, 0, 2, 1], depth, Components::Rgb).unwrap();
+            assert_eq!(row, 6 * depth.component_bytes(), "{depth:?}");
+            let mut back = vec![0u8; 32];
+            decode(&rgb, 2, 1, depth, Components::Rgb, &mut back, 32).unwrap();
+            for (got, want) in unfloats(&back).iter().zip([0.0, 0.2, 1.0, 1.0, 1.0, 0.4, 0.0, 1.0]) {
+                assert!((got - want).abs() < 0.004, "{depth:?}: {got} for {want}");
+            }
+        }
     }
 
     #[test]
@@ -382,8 +442,8 @@ mod tests {
         assert!(encode(&src, 16, usize::MAX, 2, Depth::Byte).is_err());
         let packed = encode(&src, 16, 1, 2, Depth::Byte).unwrap();
         let mut out = vec![0u8; 20];
-        assert!(decode(&packed, 1, 2, Depth::Byte, &mut out, 16).is_err());
-        assert!(decode(&packed[..4], 1, 2, Depth::Byte, &mut [0u8; 32], 16).is_err());
+        assert!(decode(&packed, 1, 2, Depth::Byte, Components::Rgba, &mut out, 16).is_err());
+        assert!(decode(&packed[..4], 1, 2, Depth::Byte, Components::Rgba, &mut [0u8; 32], 16).is_err());
         assert!(encode(&[], 0, 0, 0, Depth::Half).unwrap().is_empty());
     }
 }

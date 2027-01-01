@@ -4,7 +4,7 @@
 use std::ffi::{CString, c_void};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use crate::depth::Depth;
+use crate::depth::{Components, Depth};
 use crate::ffi::*;
 use crate::handles::{self, Kind};
 use crate::props::{PropertySet, Value, cstring};
@@ -426,8 +426,7 @@ pub struct ClipImage {
     pub render_scale: [f64; 2],
     /// The plug-in's depth (the helper converts FilmCraft's float pictures to it).
     pub depth: Depth,
-    /// Alpha alone (`kOfxImageComponentAlpha`) instead of RGBA.
-    pub alpha: bool,
+    pub comps: Components,
     /// Width over height of its pixels (`kOfxImagePropPixelAspectRatio`).
     pub pixel_aspect: f64,
 }
@@ -443,9 +442,9 @@ pub struct Clip {
     /// The clip's region of definition during a render, in canonical coordinates (`None`
     /// outside renders and for an unconnected clip).
     pub rod: Mutex<Option<[f64; 4]>>,
-    /// Images go to the plug-in as alpha alone: it only takes alpha on this clip, or prefers it
+    /// The channels of this clip's images: what it takes, or what the plug-in prefers
     /// (`kOfxImageEffectActionGetClipPreferences`).
-    pub alpha: Mutex<bool>,
+    pub comps: Mutex<Components>,
     /// The colourspaces the plug-in prefers on it, most preferred first, as of its last clip
     /// preferences (`OfxImageClipPropPreferredColourspaces_<clip>`, sanitised).
     pub preferred: Mutex<Vec<String>>,
@@ -473,7 +472,7 @@ impl Clip {
             others: Mutex::new(Vec::new()),
             time: Mutex::new(0.0),
             rod: Mutex::new(None),
-            alpha: Mutex::new(false),
+            comps: Mutex::new(Components::Rgba),
             preferred: Mutex::new(Vec::new()),
         }
         .boxed()
@@ -492,8 +491,7 @@ impl Clip {
         for k in ["OfxImageEffectPropPixelDepth", "OfxImageClipPropUnmappedPixelDepth"] {
             p.set_str(k, depth.ofx_name());
         }
-        let alpha = self.name != "Output" && only_alpha(&p.strings("OfxImageEffectPropSupportedComponents"));
-        self.set_alpha(alpha);
+        self.set_components(default_components(self.name == "Output", &p.strings("OfxImageEffectPropSupportedComponents")));
         p.set_str("OfxImageClipPropUnmappedComponents", "OfxImageComponentRGBA");
         p.set_str("OfxImageEffectPropPreMultiplication", "OfxImageAlphaPremultiplied");
         p.set_double("OfxImagePropPixelAspectRatio", 1.0);
@@ -511,14 +509,14 @@ impl Clip {
         p.set_int(RESOLVE_THUMBNAIL, 0);
     }
 
-    /// Whether images go to the plug-in as alpha alone (`kOfxImageEffectPropComponents`).
-    pub fn set_alpha(&self, alpha: bool) {
-        *lock(&self.alpha) = alpha;
-        self.props.set_str("OfxImageEffectPropComponents", if alpha { "OfxImageComponentAlpha" } else { "OfxImageComponentRGBA" });
+    /// The channels images go to the plug-in with (`kOfxImageEffectPropComponents`).
+    pub fn set_components(&self, comps: Components) {
+        *lock(&self.comps) = comps;
+        self.props.set_str("OfxImageEffectPropComponents", comps.ofx_name());
     }
 
-    pub fn is_alpha(&self) -> bool {
-        *lock(&self.alpha)
+    pub fn components(&self) -> Components {
+        *lock(&self.comps)
     }
 
     pub fn connected(&self) -> bool {
@@ -549,7 +547,7 @@ impl Clip {
         let p = PropertySet::new();
         p.set_str("OfxPropType", "OfxTypeImage");
         p.set_str("OfxImageEffectPropPixelDepth", img.depth.ofx_name());
-        p.set_str("OfxImageEffectPropComponents", if img.alpha { "OfxImageComponentAlpha" } else { "OfxImageComponentRGBA" });
+        p.set_str("OfxImageEffectPropComponents", img.comps.ofx_name());
         p.set_str("OfxImageEffectPropPreMultiplication", "OfxImageAlphaPremultiplied");
         p.set_doubles("OfxImageEffectPropRenderScale", &img.render_scale);
         p.set_double("OfxImagePropPixelAspectRatio", img.pixel_aspect);
@@ -575,10 +573,20 @@ impl Clip {
 /// DaVinci Resolve's `kOfxImageClipPropThumbnail` (on clips and images): never a thumbnail here.
 const RESOLVE_THUMBNAIL: &str = "kOfxImageClipPropThumbnail";
 
-/// Whether a clip that lists `supported` components takes alpha alone: it lists alpha and not
-/// RGBA (a clip that lists nothing takes RGBA).
-pub fn only_alpha(supported: &[String]) -> bool {
-    supported.iter().any(|c| c == "OfxImageComponentAlpha") && !supported.iter().any(|c| c == "OfxImageComponentRGBA")
+/// What a clip that lists `supported` components gets unless the plug-in prefers otherwise:
+/// RGBA if it takes it (a clip that lists nothing does), else RGB, else alpha alone (inputs
+/// only).
+pub fn default_components(output: bool, supported: &[String]) -> Components {
+    let has = |c: Components| supported.iter().any(|s| s == c.ofx_name());
+    if has(Components::Rgba) {
+        Components::Rgba
+    } else if has(Components::Rgb) {
+        Components::Rgb
+    } else if has(Components::Alpha) && !output {
+        Components::Alpha
+    } else {
+        Components::Rgba
+    }
 }
 
 #[cfg(test)]
@@ -586,11 +594,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn alpha_only_clips() {
-        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
-        assert!(only_alpha(&s(&["OfxImageComponentAlpha"])));
-        assert!(!only_alpha(&s(&["OfxImageComponentRGBA", "OfxImageComponentAlpha"])));
-        assert!(!only_alpha(&s(&[])));
-        assert!(!only_alpha(&s(&["OfxImageComponentRGB"])));
+    fn a_clip_gets_the_fullest_components_it_takes() {
+        let s = |v: &[&str]| v.iter().map(|x| format!("OfxImageComponent{x}")).collect::<Vec<_>>();
+        for output in [false, true] {
+            assert_eq!(default_components(output, &s(&[])), Components::Rgba);
+            assert_eq!(default_components(output, &s(&["RGB", "RGBA", "Alpha"])), Components::Rgba);
+            assert_eq!(default_components(output, &s(&["Alpha", "RGB"])), Components::Rgb);
+        }
+        assert_eq!(default_components(false, &s(&["Alpha"])), Components::Alpha);
+        assert_eq!(default_components(true, &s(&["Alpha"])), Components::Rgba, "an output is never alpha alone");
     }
 }

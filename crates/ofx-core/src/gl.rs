@@ -1011,6 +1011,7 @@ pub fn with_render<R>(gl: &Gl, target: &Target, body: impl FnOnce() -> R) -> R {
     body()
 }
 
+use crate::depth::Components;
 use crate::ffi::{OfxImageClipHandle, OfxImageEffectOpenGLRenderSuiteV1, OfxPropertySetHandle, OfxRectD, OfxStatus, OfxTime};
 use crate::ffi::{kOfxStatErrBadHandle, kOfxStatErrMemory, kOfxStatFailed, kOfxStatOK, kOfxStatReplyDefault};
 use crate::objects::Clip;
@@ -1052,7 +1053,7 @@ unsafe extern "C" fn clip_load_texture(
             (a.target.texture, "OfxBitDepthFloat")
         } else {
             let Some(img) = clip.image_at(time) else { return kOfxStatFailed };
-            match gl.image_texture(img.data as GLuint, img.bounds, img.row_bytes, img.alpha, format) {
+            match gl.image_texture(img.data as GLuint, img.bounds, img.row_bytes, img.comps == Components::Alpha, format) {
                 Ok(t) => t,
                 Err(e) => {
                     log::warn!("clipLoadTexture on {}: {e}", clip.name);
