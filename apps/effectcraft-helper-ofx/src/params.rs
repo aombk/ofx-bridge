@@ -95,6 +95,9 @@ pub enum Slot {
     Xy {
         ofx: String,
         normalised: bool,
+        /// A position (`…Absolute`), measured from the bottom in OFX and from the top in
+        /// EffectCraft. A size or an offset (`OfxParamDoubleTypeXY`) isn't turned.
+        absolute: bool,
     },
     /// A 3D position (`OfxParamDoubleTypeXYZ…`): x, y as [`Slot::Xy`], z as is.
     Xyz {
@@ -297,10 +300,11 @@ pub fn manifest(info: &PluginInfo, context: Context, id: String) -> Described {
                     let d = [finite_or(default.first(), 0.5), finite_or(default.get(1), 0.5)];
                     let normalised = double_type.contains("Normalised");
                     let f = if normalised || *normalised_default { d } else { [d[0] / ASSUMED_SIZE[0], d[1] / ASSUMED_SIZE[1]] };
-                    // OFX y goes up, EffectCraft's down
-                    let kind = PluginParamKind::Point { default: [f[0], 1.0 - f[1]] };
+                    // OFX y goes up, EffectCraft's down: that turns positions, not sizes
+                    let absolute = double_type.ends_with("Absolute");
+                    let kind = PluginParamKind::Point { default: [f[0], if absolute { 1.0 - f[1] } else { f[1] }] };
                     let id = param_id(&ofx, &mut taken);
-                    push(&mut params, &mut slots, id, p.label.clone(), group, kind, Slot::Xy { ofx, normalised });
+                    push(&mut params, &mut slots, id, p.label.clone(), group, kind, Slot::Xy { ofx, normalised, absolute });
                 } else if dim == 3 && is_xyz(double_type) {
                     let d = [finite_or(default.first(), 0.0), finite_or(default.get(1), 0.0), finite_or(default.get(2), 0.0)];
                     let kind = PluginParamKind::Point3 { default: [d[0], ASSUMED_SIZE[1] - d[1], d[2]] };
@@ -566,9 +570,9 @@ pub fn values(d: &Described, flat: &[f64], texts: &[String], geo: &Geometry) -> 
             Slot::Choice { ofx } => {
                 out.ofx.insert(ofx.clone(), ParamValue::Int(vec![first.map_or(0, |x| x.round().max(0.0) as i64)]));
             }
-            Slot::Xy { ofx, normalised } => {
+            Slot::Xy { ofx, normalised, absolute } => {
                 if let [x, y] = v {
-                    let c = geo.canonical([*x, *y]);
+                    let c = if *absolute { geo.canonical([*x, *y]) } else { geo.size([*x, *y]) };
                     let c = if *normalised { [c[0] / geo.layer[0].max(1.0), c[1] / geo.layer[1].max(1.0)] } else { c };
                     out.ofx.insert(ofx.clone(), ParamValue::Double(c.to_vec()));
                 }
@@ -673,7 +677,7 @@ mod tests {
     fn manifests_validate_and_values_come_back_by_ofx_name() {
         let i = info(vec![
             param("size", double(1, "OfxParamDoubleTypePlain", vec![3.0])),
-            param("centre", double(2, "OfxParamDoubleTypeXY", vec![960.0, 540.0])),
+            param("centre", double(2, "OfxParamDoubleTypeXYAbsolute", vec![960.0, 540.0])),
             param("scale", double(2, "OfxParamDoubleTypeScale", vec![1.0, 2.0])),
             param("on", ParamKind::Boolean { default: true }),
             param("mode", ParamKind::Choice { options: vec!["a".into(), "b".into()], default: 1 }),
@@ -781,6 +785,24 @@ mod tests {
         assert!(d.manifest.params[0].name.starts_with("⚠ 6 parameters not shown"));
         assert_eq!(d.slots[0], Slot::Note);
         assert_eq!(d.manifest.params.len(), d.slots.len());
+    }
+
+    #[test]
+    fn a_two_dimensional_size_is_not_turned_upside_down() {
+        let i = info(vec![
+            param("size", double(2, "OfxParamDoubleTypeXY", vec![480.0, 270.0])),
+            param("centre", double(2, "OfxParamDoubleTypeXYAbsolute", vec![480.0, 270.0])),
+        ]);
+        let d = manifest(&i, Context::Effect, effect_id(&i, Context::Effect, false));
+        // the starting values: a quarter of the layer high, and a quarter of the way up it
+        let default = |name: &str| d.manifest.params.iter().find(|p| p.id == name).map(|p| p.kind.clone());
+        assert!(matches!(default("size"), Some(PluginParamKind::Point { default }) if default == [0.25, 0.25]));
+        assert!(matches!(default("centre"), Some(PluginParamKind::Point { default }) if default == [0.25, 0.75]));
+        // padded by 10 pixels at half resolution: 100 x 30 buffer pixels past the layer's corner
+        let geo = Geometry { width: 980, height: 560, origin: [10.0; 2], scale: 0.5, layer: [1920.0, 1080.0] };
+        let v = values(&d, &[-1.0, 110.0, 40.0, 110.0, 40.0], &[], &geo);
+        assert_eq!(v.ofx.get("size"), Some(&ParamValue::Double(vec![200.0, 60.0])));
+        assert_eq!(v.ofx.get("centre"), Some(&ParamValue::Double(vec![200.0, 1020.0])));
     }
 
     #[test]
