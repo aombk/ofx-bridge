@@ -311,9 +311,15 @@ pub fn manifest(info: &PluginInfo, context: Context, id: String) -> Described {
                     let kind = PluginParamKind::Angle { default: finite_or(default.first(), 0.0) };
                     push(&mut params, &mut slots, id, p.label.clone(), group, kind, Slot::Double { ofx, comp: 0, dim: 1 });
                 } else {
+                    // a normalised default of a width or a height is a fraction of the project's
+                    let unit = match double_type.as_str() {
+                        "OfxParamDoubleTypeX" | "OfxParamDoubleTypeXAbsolute" if *normalised_default => ASSUMED_SIZE[0],
+                        "OfxParamDoubleTypeY" | "OfxParamDoubleTypeYAbsolute" if *normalised_default => ASSUMED_SIZE[1],
+                        _ => 1.0,
+                    };
                     for comp in 0..dim {
                         let kind = slider(
-                            finite_or(default.get(comp), 0.0),
+                            finite_or(default.get(comp), 0.0) * unit,
                             min.get(comp).copied(),
                             max.get(comp).copied(),
                             display_min.get(comp).copied(),
@@ -696,6 +702,25 @@ mod tests {
         assert_eq!(v.ofx.get("bad name!"), Some(&ParamValue::Int(vec![7])));
         assert_eq!(v.buttons.get("go"), Some(&true));
         assert!(v.layers.is_empty(), "no layer chosen");
+    }
+
+    #[test]
+    fn a_normalised_width_is_a_fraction_of_the_project() {
+        let radius = ParamKind::Double {
+            dim: 1,
+            default: vec![0.25],
+            min: vec![],
+            max: vec![],
+            display_min: vec![0.0],
+            display_max: vec![1.0],
+            digits: 2,
+            double_type: "OfxParamDoubleTypeX".into(),
+            normalised_default: true,
+        };
+        let i = info(vec![param("radius", radius)]);
+        let d = manifest(&i, Context::Effect, effect_id(&i, Context::Effect, false));
+        let p = d.manifest.params.iter().find(|p| p.id == "radius").expect("radius");
+        assert!(matches!(p.kind, PluginParamKind::Slider { default, .. } if default == ASSUMED_SIZE[0] / 4.0), "{:?}", p.kind);
     }
 
     fn secret(name: &str, kind: ParamKind) -> ParamInfo {
